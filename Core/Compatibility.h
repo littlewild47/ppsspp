@@ -79,6 +79,7 @@ struct CompatFlags {
 	bool ForceMax60FPS;
 	bool GoWFramerateHack60;
 	bool ClearMeshIgnoresAlpha;   // STV: el clear por malla de triangulos puede pisar el alpha (el juego no lo usa)
+	bool StvDotExacto;     // STV_DOT_RAPIDO_v1: el juego se queda con el producto escalar VFPU exacto
 	bool StvZCompartido;   // STV_ZCOMPARTIDO_v1: framebuffers con el mismo depth de la PSP comparten la imagen de depth
 	bool StvPrimerOpaco;   // STV_DCLOAD_FIJO_v1: el primer draw opaco que cubre el pase evita cargar el color viejo
 	bool StvFusionLuz;     // STV_FUSION_LUZ_v1: el multiplicado del cuadro por un buffer de luz se hace en el pase de luz

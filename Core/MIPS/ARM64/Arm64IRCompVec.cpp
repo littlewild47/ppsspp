@@ -624,6 +624,12 @@ void Arm64JitBackend::CompIR_VecAssign(IRInst inst) {
 	}
 }
 
+void Arm64JitBackend::EmitStvMultiDot(int terms, ARM64Reg v) {
+	fp_.FMUL(32, Q0, Q0, v, 0);
+	for (int i = 1; i < terms; i++)
+		fp_.FMLA(32, Q0, (ARM64Reg)(Q0 + i), v, i);
+}
+
 void Arm64JitBackend::CallVfpuMultiDot(int terms) {
 	// The routine saves nothing, so keep the guest state in what it clobbers of q16-q31, in pairs where
 	// they come in pairs.
@@ -666,6 +672,29 @@ void Arm64JitBackend::CompIR_VecHoriz(IRInst inst) {
 	switch (inst.op) {
 	case IROp::Vec4VfpuDot:
 	{
+		if (stvDotRapido_) {  // STV_DOT_RAPIDO_v1
+			if (Overlap(inst.dest, 1, inst.src1, 4) || Overlap(inst.dest, 1, inst.src2, 4)) {
+				regs_.SpillLockFPR(inst.src1, inst.src2);
+				regs_.MapVec4(inst.src1);
+				regs_.MapVec4(inst.src2);
+				regs_.MapVec4(inst.dest & ~3, MIPSMap::DIRTY);
+				fp_.FMUL(32, Q0, regs_.FQ(inst.src1), regs_.FQ(inst.src2));
+				regs_.ReleaseSpillLockFPR(inst.src1, inst.src2);
+				fp_.FADDP(32, Q0, Q0, Q0);
+				fp_.FADDP(32, Q0, Q0, Q0);
+				fp_.INS(32, regs_.FQ(inst.dest & ~3), inst.dest & 3, Q0, 0);
+			} else {
+				regs_.SpillLockFPR(inst.src1, inst.src2);
+				regs_.MapVec4(inst.src1);
+				regs_.MapVec4(inst.src2);
+				fp_.FMUL(32, Q0, regs_.FQ(inst.src1), regs_.FQ(inst.src2));
+				regs_.ReleaseSpillLockFPR(inst.src1, inst.src2);
+				fp_.FADDP(32, Q0, Q0, Q0);
+				regs_.MapFPR(inst.dest, MIPSMap::NOINIT);
+				fp_.FADDP(32, regs_.FQ(inst.dest), Q0, Q0);
+			}
+			break;
+		}
 		// The operands go to the shared routine in q0 and q1, and the result comes back in w1. The
 		// routine clobbers q4-q6 and x0-x3 too, so whatever guest state is there gets flushed: these
 		// come late in the allocation order, so usually that's nothing.
@@ -716,6 +745,24 @@ void Arm64JitBackend::CompIR_VecHoriz(IRInst inst) {
 			fp_.STR(128, INDEX_UNSIGNED, regs_.MapVec4(inst.src2), CTXREG, vecOffset);
 		}
 		regs_.ReleaseSpillLockFPR(inst.src1, inst.src1 + 4, inst.src1 + 8, inst.src1 + 12);
+		if (stvDotRapido_ && !(blockMapped && transposed)) {  // STV_DOT_RAPIDO_v1: sin rutina ni vaciar q4-q7
+			if (!blockMapped) {
+				ADDI2R(SCRATCH1_64, CTXREG, homeOffset(inst.src1), SCRATCH2);
+				if (transposed)
+					fp_.LD4(32, Q0, SCRATCH1_64);
+				else
+					fp_.LD1(32, 4, Q0, SCRATCH1_64);
+			}
+			EmitStvMultiDot(terms, regs_.MapVec4(inst.src2));
+			regs_.ReleaseSpillLockFPR(inst.src2);
+			for (int i = 0; i < 4; i++) {
+				if (IRMULTIDOT_SKIP(inst.constant) & (1 << i))
+					fp_.INS(32, Q0, i, WZR);
+			}
+			regs_.MapVec4(inst.dest, MIPSMap::NOINIT);
+			fp_.MOV(regs_.FQ(inst.dest), Q0);
+			break;
+		}
 		regs_.ReleaseSpillLockFPR(inst.src2);
 		regs_.FlushHostRegs({ Q4, Q5, Q6, Q7 });
 
@@ -741,7 +788,10 @@ void Arm64JitBackend::CompIR_VecHoriz(IRInst inst) {
 		for (int i = terms; i < 4; i++)
 			fp_.INS(32, Q4, i, WZR);
 
-		CallVfpuMultiDot(terms);
+		if (stvDotRapido_)
+			EmitStvMultiDot(terms, Q4);
+		else
+			CallVfpuMultiDot(terms);
 
 		// The routine does all four lanes anyway, so the skipped ones only have to read zero.
 		for (int i = 0; i < 4; i++) {
@@ -755,6 +805,25 @@ void Arm64JitBackend::CompIR_VecHoriz(IRInst inst) {
 
 	case IROp::Vec4VfpuCross:
 	{
+		if (stvDotRapido_) {  // STV_DOT_RAPIDO_v1: (s * t.yzx - t * s.yzx).yzx, sin fundir: paralelos dan cero exacto
+			regs_.SpillLockFPR(inst.src1, inst.src2);
+			const ARM64Reg s = regs_.MapVec4(inst.src1);
+			const ARM64Reg t = regs_.MapVec4(inst.src2);
+			fp_.EXT(Q0, t, t, 4);
+			fp_.INS(32, Q0, 2, t, 0);
+			fp_.EXT(Q1, s, s, 4);
+			fp_.INS(32, Q1, 2, s, 0);
+			fp_.FMUL(32, Q0, Q0, s);
+			fp_.FMUL(32, Q1, Q1, t);
+			regs_.ReleaseSpillLockFPR(inst.src1, inst.src2);
+			fp_.FSUB(32, Q0, Q0, Q1);
+			fp_.EXT(Q1, Q0, Q0, 4);
+			fp_.INS(32, Q1, 2, Q0, 0);
+			fp_.INS(32, Q1, 3, WZR);
+			regs_.MapVec4(inst.dest, MIPSMap::NOINIT);
+			fp_.MOV(regs_.FQ(inst.dest), Q1);
+			break;
+		}
 		// vfpu_cross() as one call of the four-term routine, which takes term i of dot k in lane k of q(i),
 		// and s in q4:
 		//   q0 = (0, -t2, t1, 0), q1 = (t2, 0, -t0, 0), q2 = (-t1, t0, 0, 0), q3 = (0, 0, t2, 0)

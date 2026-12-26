@@ -29,6 +29,12 @@
 #include "Core/MIPS/JitCommon/JitCommon.h"
 #include "Core/MIPS/JitCommon/JitState.h"
 #include "Core/Core.h"
+#include "Core/System.h"
+#if PPSSPP_PLATFORM(ANDROID)
+#include <cstdlib>
+#include <sys/system_properties.h>
+#include <android/log.h>
+#endif
 
 namespace MIPSComp {
 
@@ -59,6 +65,18 @@ void Arm64JitBackend::GenerateFixedCode(MIPSState *mipsState) {
 	// The Media Engine runs for the slices MeCore::RunFor gives it, and leaves when one runs out.
 	const bool mediaEngine = mipsState->IsMediaEngine();
 	unwind_.clear();
+	// STV_DOT_RAPIDO_v1: la 2.0 hace todos los productos escalares de la VFPU con exactitud de bit (~50 instrucciones
+	// enteras por llamada). En un Cortex-A55 eran el 30 % del EmuThread en Spider-Man 3 (48 VPS). Valvula:
+	// debug.stv.dot = 0 exacto, 1 rapido; vacia = rapido salvo [StvDotExacto]. Se lee al arrancar el juego.
+	stvDotRapido_ = !PSP_CoreParameter().compat.flags().StvDotExacto;
+#if PPSSPP_PLATFORM(ANDROID)
+	{
+		char v[PROP_VALUE_MAX] = "";
+		if (__system_property_get("debug.stv.dot", v) > 0)
+			stvDotRapido_ = atoi(v) != 0;
+		__android_log_print(ANDROID_LOG_INFO, "STV", "STV: dot %s (STV_DOT_RAPIDO_v1, debug.stv.dot)", stvDotRapido_ ? "RAPIDO" : "exacto");
+	}
+#endif
 	// This will be used as a writable scratch area, always 32-bit accessible.
 	const u8 *start = AlignCodePage();
 	if (DebugProfilerEnabled()) {

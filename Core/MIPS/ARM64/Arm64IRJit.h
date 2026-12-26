@@ -76,6 +76,8 @@ private:
 	void LoadStaticRegisters();
 	// Calls the multi-dot routine for terms terms, keeping the guest state in the registers it clobbers.
 	void CallVfpuMultiDot(int terms);
+	// STV_DOT_RAPIDO_v1: q0 = suma de q(i) * v[i], en linea.
+	void EmitStvMultiDot(int terms, Arm64Gen::ARM64Reg v);
 
 	// Note: destroys SCRATCH1.
 	void FlushAll();
@@ -171,6 +173,8 @@ private:
 	const u8 *vfpuDot_ = nullptr;
 	// See GenerateArm64VfpuMultiDot(), by the number of terms.
 	const u8 *vfpuMultiDot_[5]{};
+	// STV_DOT_RAPIDO_v1: productos escalares con NEON en vez de la rutina exacta. Se decide al generar el codigo fijo.
+	bool stvDotRapido_ = false;
 	// LoadKernel8 to StoreKernel32 on a hardware register: address in SCRATCH1, a store's value in
 	// SCRATCH2, a load's result back in SCRATCH1. Every other register is kept.
 	const u8 *kernelLoadStore_[8]{};
