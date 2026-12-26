@@ -16,9 +16,15 @@
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <optional>
+
+#include "ppsspp_config.h"
+#if PPSSPP_PLATFORM(ANDROID)
+#include <sys/system_properties.h>
+#endif
 
 #include "Common/Data/Convert/ColorConv.h"
 #include "Common/Profiler/Profiler.h"
@@ -528,11 +534,167 @@ static void ScanBoundingBox(BoundingBoxState &result, const float *cullMatrix, c
 	result = s;
 }
 
+// STV_CAJA_v1 (2026-12-26): the box around the object first, vertex by vertex only when the box can't tell.
+// Since 2.0 every draw takes the full test below (a transform and a division per vertex): 13 times the cost of the
+// 1.20.4 one in Midnight Club 3 on a Cortex-A55. Taking the box costs a load, a min and a max per vertex, and:
+//  - all eight corners outside one side: so is every vertex (linear in clip space, and with w > 0 the culling
+//    epsilon is convex): culled, as below.
+//  - all eight corners inside the near and far planes and the depth range, with w > 0: the projected Z of every vertex
+//    is between those of the corners, so none of the Z flags apply.
+// Anything else gets the exact test, and so does a draw whose first vertices share their Z (see FlatZ below).
+// debug.stv.caja=0 turns it off.
+enum class StvCaja { Fuera, Dentro, NoSe };
+
+static bool StvCajaActiva() {
+#if PPSSPP_PLATFORM(ANDROID)
+	static std::atomic<int> valor{1};
+	static std::atomic<uint32_t> vez{0};
+	if ((vez.fetch_add(1, std::memory_order_relaxed) & 0x3FFF) == 0) {
+		char prop[PROP_VALUE_MAX] = {};
+		valor.store(__system_property_get("debug.stv.caja", prop) > 0 && prop[0] == '0' ? 0 : 1, std::memory_order_relaxed);
+	}
+	return valor.load(std::memory_order_relaxed) != 0;
+#else
+	return true;
+#endif
+}
+
+#if PPSSPP_ARCH(ARM64_NEON)
+template<u32 posFmt, u32 idxFmt>
+static StvCaja StvProbarCaja(const float *m, const s8 *srcdata, const void *idata, int stride, int count) {
+	float mn[4], mx[4];
+	if constexpr (posFmt == GE_VTYPE_POS_FLOAT) {
+		float32x4_t lo = vdupq_n_f32(FLT_MAX), hi = vdupq_n_f32(-FLT_MAX);
+		int i = 0;
+		for (; i + 4 <= count; i += 4) {
+			const float32x4_t a = vld1q_f32((const float *)BoundingBoxVertex<idxFmt>(srcdata, idata, stride, i));
+			const float32x4_t b = vld1q_f32((const float *)BoundingBoxVertex<idxFmt>(srcdata, idata, stride, i + 1));
+			const float32x4_t c = vld1q_f32((const float *)BoundingBoxVertex<idxFmt>(srcdata, idata, stride, i + 2));
+			const float32x4_t d = vld1q_f32((const float *)BoundingBoxVertex<idxFmt>(srcdata, idata, stride, i + 3));
+			lo = vminq_f32(lo, vminq_f32(vminq_f32(a, b), vminq_f32(c, d)));
+			hi = vmaxq_f32(hi, vmaxq_f32(vmaxq_f32(a, b), vmaxq_f32(c, d)));
+		}
+		for (; i < count; i++) {
+			const float32x4_t a = vld1q_f32((const float *)BoundingBoxVertex<idxFmt>(srcdata, idata, stride, i));
+			lo = vminq_f32(lo, a);
+			hi = vmaxq_f32(hi, a);
+		}
+		vst1q_f32(mn, lo);
+		vst1q_f32(mx, hi);
+	} else {
+		auto leer = [&](int i) -> int16x4_t {
+			const s8 *p = BoundingBoxVertex<idxFmt>(srcdata, idata, stride, i);
+			if constexpr (posFmt == GE_VTYPE_POS_16BIT) {
+				return vld1_s16((const s16 *)p);
+			} else {
+				return vget_low_s16(vmovl_s8(vreinterpret_s8_s32(vld1_dup_s32((const s32 *)p))));
+			}
+		};
+		int16x4_t lo = vdup_n_s16(32767), hi = vdup_n_s16(-32768);
+		int i = 0;
+		for (; i + 4 <= count; i += 4) {
+			const int16x4_t a = leer(i), b = leer(i + 1), c = leer(i + 2), d = leer(i + 3);
+			lo = vmin_s16(lo, vmin_s16(vmin_s16(a, b), vmin_s16(c, d)));
+			hi = vmax_s16(hi, vmax_s16(vmax_s16(a, b), vmax_s16(c, d)));
+		}
+		for (; i < count; i++) {
+			const int16x4_t a = leer(i);
+			lo = vmin_s16(lo, a);
+			hi = vmax_s16(hi, a);
+		}
+		const float32x4_t escala = vdupq_n_f32(posFmt == GE_VTYPE_POS_16BIT ? 1.0f / 32768.0f : 1.0f / 128.0f);
+		vst1q_f32(mn, vmulq_f32(vcvtq_f32_s32(vmovl_s16(lo)), escala));
+		vst1q_f32(mx, vmulq_f32(vcvtq_f32_s32(vmovl_s16(hi)), escala));
+	}
+
+	// The eight corners, four per half: X and Y vary in the lanes, Z between the halves.
+	const float xs[4] = { mn[0], mx[0], mn[0], mx[0] }, ys[4] = { mn[1], mn[1], mx[1], mx[1] };
+	const float32x4_t X = vld1q_f32(xs), Y = vld1q_f32(ys), cero = vdupq_n_f32(0.0f);
+	const uint32x4_t todos = vdupq_n_u32(0xFFFFFFFF);
+	uint32x4_t fIzq = todos, fDer = todos, fArr = todos, fAba = todos, fCerca = todos, fLejos = todos, wPos = todos, zDentro = todos;
+	float32x4_t pMin = vdupq_n_f32(FLT_MAX), pMax = vdupq_n_f32(-FLT_MAX);
+	for (int k = 0; k < 2; k++) {
+		const float Z = k ? mx[2] : mn[2];
+		auto fila = [&](int f) {
+			return vfmaq_n_f32(vfmaq_n_f32(vdupq_n_f32(m[8 + f] * Z + m[12 + f]), X, m[f]), Y, m[4 + f]);
+		};
+		const float32x4_t x = fila(0), y = fila(1), z = fila(2), w = fila(3);
+		// A hair outside, not just outside: these are rounded differently than the exact test.
+		const float32x4_t e = vmulq_n_f32(vabsq_f32(w), 1e-4f);
+		fIzq = vandq_u32(fIzq, vcltq_f32(vaddq_f32(vaddq_f32(x, w), e), cero));
+		fDer = vandq_u32(fDer, vcltq_f32(vaddq_f32(vsubq_f32(w, x), e), cero));
+		fArr = vandq_u32(fArr, vcltq_f32(vaddq_f32(vaddq_f32(y, w), e), cero));
+		fAba = vandq_u32(fAba, vcltq_f32(vaddq_f32(vsubq_f32(w, y), e), cero));
+		const float32x4_t cerca = vaddq_f32(z, w), lejos = vsubq_f32(w, z);
+		const float32x4_t d = vaddq_f32(e, vdivq_f32(vdupq_n_f32(0.00004f), w));
+		fCerca = vandq_u32(fCerca, vcltq_f32(vaddq_f32(cerca, d), cero));
+		fLejos = vandq_u32(fLejos, vcltq_f32(vaddq_f32(lejos, d), cero));
+		wPos = vandq_u32(wPos, vcgtq_f32(w, vdupq_n_f32(1e-6f)));
+		zDentro = vandq_u32(zDentro, vandq_u32(vcgtq_f32(cerca, e), vcgtq_f32(lejos, e)));
+		const float32x4_t p = vdivq_f32(z, w);
+		pMin = vminq_f32(pMin, p);
+		pMax = vmaxq_f32(pMax, p);
+	}
+	auto todas = [](uint32x4_t v) { return vminvq_u32(v) != 0; };
+	if (todas(fIzq) || todas(fDer) || todas(fArr) || todas(fAba))
+		return StvCaja::Fuera;
+	if (!todas(wPos))
+		return StvCaja::NoSe;
+	if (todas(fCerca) || todas(fLejos))
+		return StvCaja::Fuera;
+	if (!todas(zDentro))
+		return StvCaja::NoSe;
+
+	const float esc = gstate.getViewportZScale(), cen = gstate.getViewportZCenter();
+	const float a = vminvq_f32(pMin) * esc + cen, b = vmaxvq_f32(pMax) * esc + cen;
+	const float zMin = std::min(a, b), zMax = std::max(a, b);
+	const int rMin = gstate.getDepthRangeMin(), rMax = gstate.getDepthRangeMax();
+	// Written so that a NaN fails.
+	if (!(zMin > (float)std::max(rMin, 0) + 1.0f && zMax < (float)std::min(rMax, 65535) - 1.0f))
+		return StvCaja::NoSe;
+
+	// Flat in Z on screen while the box isn't: only the exact test can tell.
+	float z0 = 0.0f;
+	for (int i = 0; i < 4; i++) {
+		float v[4];
+		const Vec4F32 pos = BoundingBoxPos<posFmt>(BoundingBoxVertex<idxFmt>(srcdata, idata, stride, i));
+		pos.Store(v);
+		const float z = v[0] * m[2] + v[1] * m[6] + v[2] * m[10] + m[14];
+		const float w = v[0] * m[3] + v[1] * m[7] + v[2] * m[11] + m[15];
+		const float pz = z / w;
+		if (i == 0)
+			z0 = pz;
+		else if (fabsf(pz - z0) > 1e-5f * fabsf(z0) + 1e-6f)
+			return StvCaja::Dentro;
+	}
+	return StvCaja::NoSe;
+}
+#endif
+
 template<u32 posFmt, u32 idxFmt>
 static bool TestBoundingBoxFast(const float *cullMatrix, const void *vdata, const void *idata, int vertexCount, const VertexDecoder *dec, bool cpuCullSupported, ClipInfoFlags *clipInfoFlags, bool *behindNear) {
 	const int stride = dec->VertexSize();
 	const s8 *srcdata = (const s8 *)vdata + dec->posoff;
 	const bool depthClip = gstate.isDepthClipEnabled();
+
+#if PPSSPP_ARCH(ARM64_NEON)
+	// STV_CAJA_v1. With fewer vertices, the box costs as much as the test.
+	if (vertexCount >= 12 && StvCajaActiva()) {
+		const StvCaja caja = StvProbarCaja<posFmt, idxFmt>(cullMatrix, srcdata, idata, stride, vertexCount);
+		if (caja == StvCaja::Fuera) {
+			return false;
+		} else if (caja == StvCaja::Dentro) {
+			if (behindNear) {
+				*behindNear = false;
+			}
+			*clipInfoFlags = ClipInfoFlags::Valid;
+			if (gstate_c.Use(GPU_USE_SCREEN_LINEAR_COLOR)) {
+				*clipInfoFlags |= ClipInfoFlags::NoNearClip;
+			}
+			return true;
+		}
+	}
+#endif
 
 	BoundingBoxState s;
 	if (depthClip) {

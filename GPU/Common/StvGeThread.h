@@ -137,7 +137,12 @@ public:
 
 private:
 	void anotar(const char *sitio) {
-		for (int i = 0; i < g_pilaHondo; i++) {
+		// Retomar un candado recursivo que este hilo YA tiene no puede bloquear, asi que no crea orden: sin esto,
+		// DrawSync (grueso, fino) -> FlushQueuedDepth (grueso otra vez) inventaba la arista fino->grueso (2.0.2).
+		bool yaTomado = false;
+		for (int i = 0; i < g_pilaHondo; i++)
+			yaTomado = yaTomado || g_pilaCand[i] == id_;
+		for (int i = 0; i < g_pilaHondo && !yaTomado; i++) {
 			const int a = g_pilaCand[i];
 			if (a == id_)
 				continue;                    // recursivo: no es arista nueva
