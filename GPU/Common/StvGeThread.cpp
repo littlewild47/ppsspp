@@ -586,17 +586,34 @@ static int ResolverCederCmd() {
 // GE en ListSync y con la espera caia de 36,6-40,4 a 35,9 VPS (4 de 4). Por
 // eso en modo automatico se mide el ritmo de vblanks cada 32 y la espera se
 // arma con >= 59 VPS y se desarma bajo 57 (y no se rearma por ~10 s).
+//
+// STV_GE_OCIO_BAJAS_v1 (2026-12-26): desarma recien con kOcioBajas revisiones
+// SEGUIDAS bajo 57 (~1,6 s) y solo cuentan las que tuvieron esperas: si nadie
+// espero, la espera no tiene la culpa del atraso y desarmarla no devuelve nada.
+// Con una sola revision, cualquier tiron suelto (32 vblanks atrasados 28 ms) o
+// una carga de ranura dejaba ~10 s a 30 cuadros con el juego ya a velocidad
+// plena: OutRun en f280, 27-31 cuadros durante 10 s tras un tiron de 300 ms; el
+// PPSSPP oficial seguia a 60. Contrapeso: Midnight Club 3 SI llega a armar en
+// sus tramos livianos y ahi esperar lo baja a ~55; cada desarme seguido duplica
+// el enfriamiento (10,7 -> 21 -> 43 s) y un minuto armado sin caer lo repone.
 // Valvula: setprop debug.stv.ge.ocio 0 = nunca, 1 = automatico (defecto),
 // 2 = siempre (para pruebas).
 static int g_ocio = 1;
 static bool g_ocioHolgura = false;     // modo 1: hay holgura y la espera esta armada
 static int g_ocioEnfriar = 0;          // revisiones que faltan para poder rearmar
+static int g_ocioBajas = 0;            // revisiones seguidas bajo kOcioDesarmar con la espera armada
 static double g_ocioVps = 0.0;         // ultimo ritmo medido (testigo)
 static uint64_t g_ocioArmadas = 0, g_ocioDesarmadas = 0;
 static std::chrono::steady_clock::time_point g_ocioT0{};
 inline constexpr double kOcioArmar = 59.0;
 inline constexpr double kOcioDesarmar = 57.0;
 inline constexpr int kOcioEnfriar = 20;  // 20 * 32 vblanks ~ 10,7 s
+inline constexpr int kOcioBajas = 3;     // 3 * 32 vblanks ~ 1,6 s (STV_GE_OCIO_BAJAS_v1)
+inline constexpr int kOcioEnfriarMax = 80;  // ~43 s
+inline constexpr int kOcioSano = 112;    // ~60 s armado sin caer: el enfriamiento vuelve al minimo
+static int g_ocioEnfriarProx = kOcioEnfriar;  // enfriamiento del proximo desarme
+static int g_ocioArmadoHace = 0;         // revisiones seguidas con la espera armada
+static uint64_t g_ocioEsperasAntes = 0;  // g_ocioEsperas en la revision anterior
 static int g_ocioRevision = 0;
 static uint32_t g_ocioAnuncio = 0;
 static std::atomic<uint64_t> g_ocioLlamadas{0};   // Idle con el worker activo
@@ -1025,16 +1042,25 @@ void PorVblank() {
 		const int antes = g_ocio;
 		g_ocio = ResolverOcio();
 		// La holgura: ritmo de vblanks de pared en estas 32. Una pausa (menu)
-		// da un ritmo bajisimo y desarma, que es lo prudente.
+		// da un ritmo bajisimo en UNA revision: no alcanza para desarmar.
 		const auto ahora = std::chrono::steady_clock::now();
 		if (g_ocioT0.time_since_epoch().count() != 0) {
 			const double dt = std::chrono::duration<double>(ahora - g_ocioT0).count();
 			g_ocioVps = dt > 0.0 ? kInvalFramesRevision / dt : 0.0;
 			if (g_ocioEnfriar > 0)
 				g_ocioEnfriar--;
-			if (g_ocioHolgura && g_ocioVps < kOcioDesarmar) {
+			const uint64_t esperas = g_ocioEsperas.load(std::memory_order_relaxed);
+			const bool espero = esperas != g_ocioEsperasAntes;
+			g_ocioEsperasAntes = esperas;
+			g_ocioBajas = (g_ocioHolgura && espero && g_ocioVps < kOcioDesarmar) ? g_ocioBajas + 1 : 0;
+			g_ocioArmadoHace = g_ocioHolgura ? g_ocioArmadoHace + 1 : 0;
+			if (g_ocioArmadoHace >= kOcioSano)
+				g_ocioEnfriarProx = kOcioEnfriar;
+			if (g_ocioBajas >= kOcioBajas) {
+				g_ocioBajas = 0;
 				g_ocioHolgura = false;
-				g_ocioEnfriar = kOcioEnfriar;
+				g_ocioEnfriar = g_ocioEnfriarProx;
+				g_ocioEnfriarProx = std::min(g_ocioEnfriarProx * 2, kOcioEnfriarMax);
 				g_ocioDesarmadas++;
 			} else if (!g_ocioHolgura && g_ocioEnfriar == 0 && g_ocioVps >= kOcioArmar) {
 				g_ocioHolgura = true;
@@ -1046,8 +1072,8 @@ void PorVblank() {
 		// lib no lleva el parche (distinto de "la valvula esta en 0").
 		if (g_ocio != antes || ++g_ocioAnuncio >= kInvalAnuncioCada) {
 			g_ocioAnuncio = 0;
-			char b[224];
-			snprintf(b, sizeof(b), "STV: ocio %s holgura=%d vps=%.1f armadas=%llu desarmadas=%llu (debug.stv.ge.ocio) llamadas=%llu esperas=%llu saltadas=%llu (STV_GE_OCIO_v1)",
+			char b[288];
+			snprintf(b, sizeof(b), "STV: ocio %s holgura=%d vps=%.1f armadas=%llu desarmadas=%llu (debug.stv.ge.ocio) llamadas=%llu esperas=%llu saltadas=%llu (STV_GE_OCIO_v1 STV_GE_OCIO_BAJAS_v1)",
 				g_ocio == 0 ? "apagado" : (g_ocio == 2 ? "SIEMPRE" : "AUTO"),
 				g_ocioHolgura ? 1 : 0, g_ocioVps,
 				(unsigned long long)g_ocioArmadas, (unsigned long long)g_ocioDesarmadas,
