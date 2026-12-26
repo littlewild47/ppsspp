@@ -35,6 +35,7 @@
 #include "Core/CoreTiming.h"
 #include "Core/HLE/sceGe.h"
 #include "Core/MIPS/MIPS.h"
+#include "Core/System.h"
 #include "GPU/Common/StvGeThread.h"
 #include "Common/StvProp.h"
 #include "GPU/GPU.h"
@@ -624,14 +625,15 @@ static std::atomic<uint64_t> g_ocioEsperas{0};    // ...con un hilo en Draw/List
 static std::atomic<uint64_t> g_ocioSaltadas{0};   // ...sin ningun hilo esperando al GE: no se mira ni el candado
 
 static int ResolverOcio() {
+	const int defecto = PSP_CoreParameter().compat.flags().StvOcioTotal ? 3 : 1;  // por juego, desde el compat.ini
 	const char *e = getenv("STV_GE_OCIO");
-	if (e && *e) return (*e >= '0' && *e <= '3') ? *e - '0' : 1;
+	if (e && *e) return (*e >= '0' && *e <= '3') ? *e - '0' : defecto;
 #if defined(__ANDROID__)
 	char prop[PROP_VALUE_MAX] = { 0 };
 	if (__system_property_get("debug.stv.ge.ocio", prop) > 0 && prop[0])
-		return (prop[0] >= '0' && prop[0] <= '3') ? prop[0] - '0' : 1;
+		return (prop[0] >= '0' && prop[0] <= '3') ? prop[0] - '0' : defecto;
 #endif
-	return 1;
+	return defecto;
 }
 
 bool StallLibreActivo() {
@@ -1091,7 +1093,7 @@ void PorVblank() {
 			g_ocioAnuncio = 0;
 			char b[288];
 			snprintf(b, sizeof(b), "STV: ocio %s holgura=%d vps=%.1f armadas=%llu desarmadas=%llu (debug.stv.ge.ocio) llamadas=%llu esperas=%llu saltadas=%llu (STV_GE_OCIO_v1 STV_GE_OCIO_BAJAS_v1)",
-				g_ocio == 0 ? "apagado" : (g_ocio == 2 ? "SIEMPRE" : "AUTO"),
+				g_ocio == 0 ? "apagado" : (g_ocio == 2 ? "SIEMPRE" : (g_ocio == 3 ? "TOTAL" : "AUTO")),
 				g_ocioHolgura ? 1 : 0, g_ocioVps,
 				(unsigned long long)g_ocioArmadas, (unsigned long long)g_ocioDesarmadas,
 				(unsigned long long)g_ocioLlamadas.load(std::memory_order_relaxed),
