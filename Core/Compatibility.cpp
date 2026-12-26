@@ -125,6 +125,7 @@ void Compatibility::CheckSettings(IniFile &iniFile, const std::string &gameID) {
 	CheckSetting(iniFile, gameID, "GoWFramerateHack60", &flags_.GoWFramerateHack60);
 	CheckSetting(iniFile, gameID, "ClearMeshIgnoresAlpha", &flags_.ClearMeshIgnoresAlpha);
 	CheckSetting(iniFile, gameID, "StvDotExacto", &flags_.StvDotExacto);  // STV_DOT_RAPIDO_v1
+	CheckSetting(iniFile, gameID, "StvReloj444", &flags_.StvReloj444);  // STV_RELOJ_AUTO_v1
 	CheckSetting(iniFile, gameID, "StvOcioTotal", &flags_.StvOcioTotal);  // STV_GE_OCIO_v1
 	CheckSetting(iniFile, gameID, "StvZCompartido", &flags_.StvZCompartido);  // STV_ZCOMPARTIDO_v1
 	CheckSetting(iniFile, gameID, "StvPrimerOpaco", &flags_.StvPrimerOpaco);  // STV_DCLOAD_FIJO_v1

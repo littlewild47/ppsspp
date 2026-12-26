@@ -36,6 +36,7 @@
 #include "Core/HLE/sceKernelInterrupt.h"
 #include "Core/HLE/sceKernelModule.h"
 #include "Common/System/System.h"
+#include "Common/StvProp.h"
 
 struct VolatileWaitingThread {
 	SceUID threadID;
@@ -79,8 +80,21 @@ int PowerScaleFromDefaultClock(int us) {
 	return (int)((s64)us * 222000000 / (pllFreq > 0 ? pllFreq : 222000000));
 }
 
+// STV_RELOJ_AUTO_v1 (2026-12-26): con el ajuste en Auto (0), los juegos de [StvReloj444] del compat.ini corren con la PSP a
+// 444 MHz: su motor no cierra el cuadro a 333 y presenta 40-50 cuadros con la velocidad al 100 %. Un valor puesto por el
+// usuario manda siempre, y RequireDefaultCPUClock manda sobre todo.
+// Valvula: debug.stv.reloj (se lee al abrir el juego): 0 = Auto de fabrica, N = N MHz en cualquier juego, vacia = la lista.
+static int g_stvRelojProp = -1;
+
 int GetLockedCPUSpeedMhz() {
-	return PSP_CoreParameter().compat.flags().RequireDefaultCPUClock ? 0 : g_Config.iLockedCPUSpeed;
+	const auto &flags = PSP_CoreParameter().compat.flags();
+	if (flags.RequireDefaultCPUClock)
+		return 0;
+	if (g_Config.iLockedCPUSpeed != 0)
+		return g_Config.iLockedCPUSpeed;
+	if (g_stvRelojProp >= 0)
+		return g_stvRelojProp;
+	return flags.StvReloj444 ? 444 : 0;
 }
 
 // The CPU mhz can only be a multiple of the PLL divided by 511.
@@ -156,7 +170,10 @@ void __PowerInit() {
 	RealpllFreq = PowerPllMhzToHz(222);
 	RealbusFreq = PowerBusMhzToHz(111);
 	RealcpuFreq = PowerCpuMhzToHz(222, RealpllFreq);
+	g_stvRelojProp = StvPropDef("debug.stv.reloj", -1);
 	PowerApplyClocks();
+	// Testigo en los dos estados: si falta la linea, la lib no lleva la pieza.
+	ERROR_LOG(Log::HLE, "STV: reloj de la PSP %d MHz (0 = el del juego), ajuste=%d (STV_RELOJ_AUTO_v1)", appliedLockMhz, g_Config.iLockedCPUSpeed);
 }
 
 void __PowerCheckLockedClock() {
