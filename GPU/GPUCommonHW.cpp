@@ -1386,7 +1386,11 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 					extVerts = std::min(extVerts, std::min(maxVerts, (int)VERTEX_BUFFER_MAX));
 					ClipInfoFlags f{};
 					if (extVerts > 0 && drawEngineCommon_->TestBoundingBoxFast(gstate_c.cullMatrix, Memory::GetPointerUnchecked(gstate_c.vertexAddr), nullptr, extVerts, decoder, vertexType, &f, drawEngineCommon_->CpuCullSupported()) && !(f & ClipInfoFlags::FlatZ)) {
-						extFlags |= f & (ClipInfoFlags::CpuCull | ClipInfoFlags::SoftClipCull | ClipInfoFlags::MinMaxZDiscard | ClipInfoFlags::DepthClamp | ClipInfoFlags::DepthClampFragment);
+						// The enum's & gives a bool, so one by one.
+						for (ClipInfoFlags bit : { ClipInfoFlags::CpuCull, ClipInfoFlags::SoftClipCull, ClipInfoFlags::MinMaxZDiscard, ClipInfoFlags::DepthClamp, ClipInfoFlags::DepthClampFragment }) {
+							if (f & bit)
+								extFlags |= bit;
+						}
 					}
 				}
 				int commandsExecuted = drawEngineCommon_->ExtendNonIndexedPrim(src, stall, decoder, vertTypeID, clockwise, &bytesRead, isTriangle, extFlags, maxVerts);
