@@ -3,12 +3,12 @@ set(GIT_VERSION "unknown")
 set(GIT_VERSION_UPDATE "1")
 
 find_package(Git)
-# STV: version pineada. La rama stv/1.20.4 lleva commits encima del tag y el
+# STV: version pineada. La rama stv/2.0 lleva commits encima del tag y el
 # describe daria "v1.20.4-N-g..." contaminando el binario; la prueba de
 # identidad byte a byte del paso 0 de F6 exige la cadena exacta del build de
 # produccion. La identidad real de cada build viaja en el versionName del APK
 # y en los strings de marca STV_*.
-set(GIT_VERSION "v1.20.4")
+set(GIT_VERSION "v2.0.2")
 if(FALSE AND GIT_FOUND AND EXISTS "${SOURCE_DIR}/.git/")
 	execute_process(COMMAND ${GIT_EXECUTABLE} describe --always
 		WORKING_DIRECTORY ${SOURCE_DIR}
