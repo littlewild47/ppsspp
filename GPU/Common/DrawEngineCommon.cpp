@@ -407,11 +407,31 @@ static inline Vec4F32 DivideExact(Vec4F32 a, Vec4F32 b) {
 #endif
 }
 
+static bool StvRecorteReflejo() {
+#if PPSSPP_PLATFORM(ANDROID)
+	// Read once: the valve needs a restart.
+	static const bool activo = [] {
+		char prop[PROP_VALUE_MAX] = {};
+		return !(__system_property_get("debug.stv.recorte", prop) > 0 && prop[0] == '0');
+	}();
+	return activo;
+#else
+	return true;
+#endif
+}
+
 // Whether ClipCullPrims can clip every triangle of a draw with this state, not needing the clip distance.
 static bool CpuCanClipAll() {
 	const GETexMapMode uvGen = gstate.getUVGenMode();
 	const bool normalTexGen = uvGen == GE_TEXMAP_ENVIRONMENT_MAP || (uvGen == GE_TEXMAP_TEXTURE_MATRIX && gstate.getUVProjMode() == GE_PROJMAP_NORMALIZED_NORMAL);
-	return !(gstate.isTextureMapEnabled() && normalTexGen);
+	if (!(gstate.isTextureMapEnabled() && normalTexGen)) {
+		return true;
+	}
+	// STV_RECORTE_REFLEJO_v1 (2026-12-26): without clip distances (Mali-G57 r40), the environment mapped draws
+	// went to software transform, so the reflection of a surface got other depths than its base pass, clipped here:
+	// black wedges flickering over the windshield in Midnight Club 3. The texgen from the interpolated normals is a tiny
+	// bit off from the GE's on the vertices clipping makes. debug.stv.recorte=0 goes back.
+	return !gstate_c.Use(GPU_USE_CLIP_DISTANCE) && StvRecorteReflejo();
 }
 
 // This optionally culls collections of points against the six planes, and always computes the min and max of Z and W.
@@ -1331,7 +1351,7 @@ int DrawEngineCommon::ClipCullPrims(GEPrimitiveType prim, u8 *verts, const DecVt
 	// near plane. The new vertices are interpolated from the decoded ones, so the GPU transforms them like the rest.
 	// That's only right where the vertex outputs are linear in them: the GE interpolates the lit colors, so with
 	// lighting, the ends of the clipped edges are lit here (fmt.cpuLit), and the new vertices take those colors.
-	// Normal-based texgen is left to the GPU's clip distance, culling only what is culled whole.
+	// Normal-based texgen is left to the GPU's clip distance, if there is one, culling only what is culled whole.
 	const bool rangeCulling = gstate_c.Use(GPU_USE_VS_RANGE_CULLING) && gstate_c.submitType == SubmitType::DRAW;
 	const bool canClip = CpuCanClipAll() && (!gstate.isLightingEnabled() || fmt.cpuLit);
 	const bool reversed = BatchTrianglesReversed();
