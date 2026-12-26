@@ -1,4 +1,5 @@
 #include "GPU/Common/StvTraza.h"
+#include "Common/StvProp.h"
 #include "Common/StvMedidor.h"
 #include "ppsspp_config.h"
 
@@ -2810,6 +2811,19 @@ bool GPUCommon::PerformMemoryCopy(u32 dest, u32 src, int size, GPUCopyFlag flags
 	// EmuThread; el plano no las listo pero son entradas a territorio GPU
 	// igual que las syscalls sceGe — mismo candado (idem los tres Perform de
 	// abajo; Readback/WriteColor delegan en este).
+	//
+	// STV_COPIA_CHICA_v1 (2026-12-26): Spider-Man 3 keeps its own tables in VRAM and memcpys them out a word at a time, and each
+	// copy waited here for the GE thread's pass (1 ms a frame). So few bytes never match a framebuffer in
+	// NotifyFramebufferCopy (which wants whole rows), so the outcome is the same without its lock: copy and invalidate.
+	// InvalidateCache queues itself if the GE thread is busy.
+	if (size > 0 && size <= 16 && (int)flags == 0 && stvge::NivelActivo() != 0 && !stvge::EnWorker() && Memory::IsVRAMAddress(src) && !Memory::IsVRAMAddress(dest) && Memory::IsValidRange(dest, size) && Memory::IsValidRange(src, size)) {
+		static const bool chica = StvPropDef("debug.stv.copiachica", 1) != 0;
+		if (chica) {
+			memmove(Memory::GetPointerWriteUnchecked(dest), Memory::GetPointerUnchecked(src), size);
+			InvalidateCache(dest, size, GPU_INVALIDATE_HINT);
+			return true;
+		}
+	}
 	stvge::CandadoGe candadoGe(stvmed::R_CAND_MEMOP);
 	if (size == 0) {
 		_dbg_assert_msg_(false, "Zero-sized PerformMemoryCopy: %08x -> %08x, size %d (flag: %d)", src, dest, size, (int)flags);
