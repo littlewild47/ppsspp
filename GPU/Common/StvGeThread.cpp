@@ -599,7 +599,7 @@ static int ResolverCederCmd() {
 // plena: OutRun en f280, 27-31 cuadros durante 10 s tras un tiron de 300 ms; el
 // PPSSPP oficial seguia a 60. Contrapeso: Midnight Club 3 SI llega a armar en
 // sus tramos livianos y ahi esperar lo baja a ~55; cada desarme seguido duplica
-// el enfriamiento (10,7 -> 21 -> 43 s) y un minuto armado sin caer lo repone.
+// el enfriamiento (2 -> 4 -> 8 -> 17 -> 34 s; arrancaba en 10,7 y una nube de polvo de OutRun, que es GPU, dejaba 11 s a 30 cuadros) y un minuto armado sin caer lo repone.
 // Valvula: setprop debug.stv.ge.ocio 0 = nunca, 1 = automatico (defecto),
 // 2 = siempre (para pruebas).
 static int g_ocio = 1;
@@ -611,9 +611,9 @@ static uint64_t g_ocioArmadas = 0, g_ocioDesarmadas = 0;
 static std::chrono::steady_clock::time_point g_ocioT0{};
 inline constexpr double kOcioArmar = 59.0;
 inline constexpr double kOcioDesarmar = 57.0;
-inline constexpr int kOcioEnfriar = 20;  // 20 * 32 vblanks ~ 10,7 s
+inline constexpr int kOcioEnfriar = 4;   // 4 * 32 vblanks ~ 2,1 s; se duplica en cada desarme seguido (STV_GE_OCIO_REARME_v1)
 inline constexpr int kOcioBajas = 3;     // 3 * 32 vblanks ~ 1,6 s (STV_GE_OCIO_BAJAS_v1)
-inline constexpr int kOcioEnfriarMax = 80;  // ~43 s
+inline constexpr int kOcioEnfriarMax = 64;  // ~34 s
 inline constexpr int kOcioSano = 112;    // ~60 s armado sin caer: el enfriamiento vuelve al minimo
 static int g_ocioEnfriarProx = kOcioEnfriar;  // enfriamiento del proximo desarme
 static int g_ocioArmadoHace = 0;         // revisiones seguidas con la espera armada

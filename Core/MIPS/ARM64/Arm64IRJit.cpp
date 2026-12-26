@@ -21,7 +21,10 @@
 
 #include <cstddef>
 #include <map>
+#include "Common/File/FileUtil.h"
+#include "Common/StvProp.h"
 #include "Core/MemMap.h"
+#include "Core/System.h"
 #include "Core/MIPS/MIPSTables.h"
 #include "Core/MIPS/ARM64/Arm64IRJit.h"
 #include "Core/MIPS/ARM64/Arm64IRRegCache.h"
@@ -256,6 +259,26 @@ bool Arm64JitBackend::CompileBlock(int block_num, u32 startPC, const IRInst *ins
 	}
 
 	RecordIRAddresses(block_num, addresses);
+
+	// STV_JITMAPA_v1 (instrumento): debug.stv.jitmapa=1 escribe cada bloque (direccion, tamano, PC del juego y su IR) en
+	// PSP/SYSTEM/DUMP/stvjit.txt, para repartir un perfil del codigo generado (tools/banco-psp/perfil-jit.py).
+	static const bool stvMapa = StvPropDef("debug.stv.jitmapa", 0) != 0;
+	if (stvMapa) {
+		static FILE *f = nullptr;
+		if (!f) {
+			File::CreateFullPath(GetSysDirectory(DIRECTORY_DUMP));
+			f = File::OpenCFile(GetSysDirectory(DIRECTORY_DUMP) / "stvjit.txt", "wb");
+		}
+		if (f) {
+			fprintf(f, "B %llx %x %08x %d\n", (unsigned long long)(uintptr_t)blockStart, (int)(GetCodePointer() - blockStart), startPC, count);
+			for (int i = 0; i < count && i < (int)addresses.size(); ++i) {
+				char temp[512];
+				DisassembleIR(temp, sizeof(temp), instructions[i]);
+				fprintf(f, "I %x %s\n", (int)(addresses[i] - blockStart), temp);
+			}
+			fflush(f);
+		}
+	}
 
 	if (logBlocks_ > 0) {
 		--logBlocks_;
