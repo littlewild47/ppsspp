@@ -28,6 +28,7 @@
 
 #include "Common/Data/Convert/ColorConv.h"
 #include "Common/Profiler/Profiler.h"
+#include "Common/StvProp.h"
 #include "Common/LogReporting.h"
 #include "Common/Math/SIMDHeaders.h"
 #include "Common/Math/CrossSIMD.h"
@@ -405,6 +406,13 @@ static inline Vec4F32 DivideExact(Vec4F32 a, Vec4F32 b) {
 	a /= b;
 	return a;
 #endif
+}
+
+// STV_ZRUTA_v1 (instrument): debug.stv.zruta, bits that turn off the depth fallbacks for GPUs without clip distances:
+// 1 = fragment shader depth clamp, 2 = CPU clipping and culling, 4 = the vertex Z snap (VertexShaderGenerator.cpp).
+int StvZRuta() {
+	static const int ruta = StvPropDef("debug.stv.zruta", 0);
+	return ruta;
 }
 
 static bool StvRecorteReflejo() {
@@ -827,6 +835,11 @@ static bool TestBoundingBoxFast(const float *cullMatrix, const void *vdata, cons
 		}
 	}
 
+	if (StvZRuta() & 1)
+		flags &= ~ClipInfoFlags::DepthClampFragment;
+	if (StvZRuta() & 2)
+		flags &= ~ClipInfoFlags::CpuCull;
+
 	*clipInfoFlags = flags;
 	return true;
 }
@@ -842,7 +855,7 @@ ClipInfoFlags DrawEngineCommon::UncheckedClipInfoFlags() {
 	// God of War's time at 3x on a Mali-G57), and characters rarely reach the near or far plane. Morphed draws
 	// are rare.
 	const bool skinned = (gstate.vertType & GE_VTYPE_WEIGHT_MASK) != 0;
-	if (needFragmentDepthClamp() && !gstate_c.Use(GPU_USE_DEPTH_CLAMP) && !skinned) {
+	if (needFragmentDepthClamp() && !gstate_c.Use(GPU_USE_DEPTH_CLAMP) && !skinned && !(StvZRuta() & 1)) {
 		flags |= ClipInfoFlags::Valid | ClipInfoFlags::DepthClampFragment;
 	}
 	if (needFragmentMinMaxClipping() && !gstate_c.Use(GPU_USE_CLIP_DISTANCE)) {

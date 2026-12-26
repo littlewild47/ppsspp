@@ -63,6 +63,8 @@
 // TODO: Skip all this if we can actually get a 16-bit depth buffer along with stencil, which
 // is a bit of a rare configuration, although quite common on mobile.
 
+int StvZRuta();  // DrawEngineCommon.cpp
+
 bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguageDesc &compat, Draw::Bugs bugs, uint32_t *attrMask, uint64_t *uniformMask, VertexShaderFlags *vertexShaderFlags, std::string *errorString) {
 	*attrMask = 0;
 	*uniformMask = 0;
@@ -997,7 +999,8 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 	// on GPUs without cull distances (DBZ Tenkaichi Tag Team's outlines, Naruto's grass). This is
 	// for the two to agree, not PSP behavior. Z steps of a whole unit break decals (Star Wars Lethal
 	// Alliance).
-	WRITE(p, "  outPos.z = floor(outPos.z * 8.0 + 0.5) * 0.125;\n");
+	if (!(StvZRuta() & 4))
+		WRITE(p, "  outPos.z = floor(outPos.z * 8.0 + 0.5) * 0.125;\n");
 	if (PSP_CoreParameter().compat.flags().SnapVertexXY && !isModeThrough) {
 		// The GE puts vertices on a 1/16 pixel grid, so two draws of the same geometry rasterize the same even when their
 		// matrices round differently, and an EQUAL depth test between them passes. Rounding came out closer to the PSP
