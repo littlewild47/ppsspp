@@ -58,7 +58,8 @@ bool __GeTriggerInterrupt(int listid, u32 pc, u64 atTicks);
 // Forgets the GE interrupts that have been raised but not taken, as resetting the GE does.
 void __GeCancelRaisedInterrupts(bool interruptRunning);
 void __GeWaitCurrentThread(GPUSyncType type, SceUID waitId, const char *reason);
-bool __GeHayHilosEsperando();  // STV_GE_OCIO_v1
+bool __GeHayHilosEsperando();
+bool __GeAdelantarAviso();  // STV_AVISO_v1  // STV_GE_OCIO_v1
 bool __GeTriggerWait(GPUSyncType type, SceUID waitId);
 
 // Export functions for use by Util/PPGe

@@ -42,6 +42,10 @@
 #include "GPU/GPUState.h"
 #include "GPU/GPUCommon.h"
 #include <optional>
+#include "ext/xxhash.h"
+#if PPSSPP_PLATFORM(ANDROID)
+#include <android/log.h>
+#endif
 
 #include "Common/StvMedidor.h"
 #include "GPU/Common/StvGeThread.h"  // STV_GE_THREAD_v1
@@ -93,6 +97,28 @@ struct GeInterruptData {
 };
 
 static std::list<GeInterruptData> ge_pending_cb;
+
+// STV_AVISO_v1 (2026-12-26): el aviso de fin de lista, adelantado. El juego espera el aviso de la primera lista del cuadro para
+// seguir con la logica del siguiente, y el hilo del GE tarda en llegar al final: 1 a 2,5 ms por cuadro sin nada que hacer
+// (Spider-Man 3). Si el juego ya no tiene que correr y la lista en curso esta entera (sin stall), se llama YA a su funcion
+// de fin; la contabilidad (COMPLETED, sacarla de la cola, despertar a ListSync/DrawSync) queda para el final real, que no la
+// vuelve a llamar. El dato que recibe la funcion esta al final de la lista: se usa el de la ultima vez que corrio la misma.
+// RIESGO: el juego puede reescribir memoria que la lista todavia lee. "pisadas" cuenta las listas que cambiaron en el medio.
+struct StvAvisoPrev { u16 token; u32 pc; };
+static std::map<u32, StvAvisoPrev> g_avisoPrev;   // por direccion de lista
+static int g_avisoEnCurso = -1;
+struct StvAvisada { bool si; u16 token; u32 pc; u32 ini; u64 hash; };
+static StvAvisada g_avisada[64];
+static u32 g_avisoN = 0, g_avisoFallos = 0, g_avisoPisadas = 0, g_avisoSinDato = 0;
+
+static void StvAvisoLimpiar() {
+	g_avisoEnCurso = -1;
+	for (auto &a : g_avisada)
+		a.si = false;
+}
+static u64 StvAvisoHash(u32 ini, u32 fin) {
+	return fin > ini && fin - ini < 0x100000 && Memory::IsValidRange(ini, fin - ini) ? XXH3_64bits(Memory::GetPointerUnchecked(ini), fin - ini) : 0;
+}
 static int geSyncEvent;
 static int geInterruptEvent;
 static int geCycleEvent;
@@ -162,9 +188,40 @@ public:
 			return false;
 		}
 
+		// STV_AVISO_v1: la llamada adelantada. Nada de contabilidad: la lista sigue corriendo.
+		if (g_avisoEnCurso == intrdata.listid) {
+			SubIntrHandler *h = get(dl->subIntrBase | PSP_GE_SUBINTR_FINISH);
+			if (h == NULL) {
+				g_avisoEnCurso = -1;
+				ge_pending_cb.pop_front();
+				return false;
+			}
+			const StvAvisada &a = g_avisada[intrdata.listid & 63];
+			currentMIPS->pc = h->handlerAddress;
+			currentMIPS->r[MIPS_REG_A0] = a.token;
+			currentMIPS->r[MIPS_REG_A1] = h->handlerArg;
+			currentMIPS->r[MIPS_REG_A2] = sceKernelGetCompiledSdkVersion() <= 0x02000010 ? 0 : a.pc + 4;
+			return true;
+		}
+
 		gpu->InterruptStart(intrdata.listid);
 
 		const u32 cmd = intrdata.cmd;
+		bool yaAvisada = false;
+		if (cmd == GE_CMD_FINISH && dl->signal == PSP_GE_SIGNAL_NONE) {
+			StvAvisada &a = g_avisada[intrdata.listid & 63];
+			yaAvisada = a.si;
+			if (a.si) {
+				a.si = false;
+				if (a.token != dl->subIntrToken)
+					g_avisoFallos++;
+				if (a.hash != StvAvisoHash(a.ini, a.pc))
+					g_avisoPisadas++;
+			}
+			if (g_avisoPrev.size() > 256)
+				g_avisoPrev.clear();
+			g_avisoPrev[dl->startpc] = StvAvisoPrev{ dl->subIntrToken, intrdata.pc };
+		}
 		int subintr = -1;
 		if (dl->subIntrBase >= 0) {
 			switch (dl->signal) {
@@ -202,7 +259,7 @@ public:
 			dl->signal = PSP_GE_SIGNAL_HANDLER_SUSPEND;
 		}
 
-		SubIntrHandler* handler = get(subintr);
+		SubIntrHandler* handler = yaAvisada ? nullptr : get(subintr);
 		if (handler != NULL) {
 			// The callback may read the depth buffer on the CPU (light flares in Syphon Filter, Wipeout Pure
 			// and Resistance: Retribution), and on hardware the drawing is done by now.
@@ -278,6 +335,10 @@ public:
 
 		GeInterruptData intrdata = ge_pending_cb.front();
 		ge_pending_cb.pop_front();
+		if (g_avisoEnCurso == intrdata.listid) {   // STV_AVISO_v1
+			g_avisoEnCurso = -1;
+			return;
+		}
 		if (!gpu->IsValidListId(intrdata.listid)) {
 			ERROR_LOG(Log::sceGe, "GE interrupt finished for invalid list %d", intrdata.listid);
 			return;
@@ -357,6 +418,8 @@ void __GeInit() {
 	memset(&ge_used_callbacks, 0, sizeof(ge_used_callbacks));
 	memset(&ge_callback_data, 0, sizeof(ge_callback_data));
 	ge_pending_cb.clear();
+	StvAvisoLimpiar();
+	g_avisoPrev.clear();
 	__RegisterIntrHandler(PSP_GE_INTR, new GeIntrHandler());
 
 	geSyncEvent = CoreTiming::RegisterEvent("GeSyncEvent", &__GeExecuteSync);
@@ -395,6 +458,7 @@ void __GeDoState(PointerWrap &p) {
 		}
 	}
 	if (p.mode == p.MODE_READ) {
+		StvAvisoLimpiar();
 		for (const auto &intrdata : ge_pending_cb) {
 			if (!gpu->IsValidListId(intrdata.listid)) {
 				ERROR_LOG(Log::sceGe, "Savestate failure: invalid pending GE interrupt list id %d", intrdata.listid);
@@ -442,6 +506,7 @@ bool __GeTriggerSync(GPUSyncType type, int id, u64 atTicks) {
 }
 
 void __GeCancelRaisedInterrupts(bool interruptRunning) {
+	StvAvisoLimpiar();
 	int count = __CancelRaisedInterrupts(PSP_GE_INTR);
 	// They're raised in the order they were triggered. Hence these are the oldest ones - after the one
 	// being handled right now (if any) which is still needed when its handler returns.
@@ -493,6 +558,37 @@ bool __GeHayHilosEsperando() {
 			return true;
 	}
 	return false;
+}
+
+// STV_AVISO_v1. Solo EmuThread, desde el ocio y con el hilo del GE corriendo una lista. true = hay un aviso agendado para ya.
+bool __GeAdelantarAviso() {
+	static u32 llamadas = 0;
+#if PPSSPP_PLATFORM(ANDROID)
+	if (++llamadas % 600 == 0)
+		__android_log_print(ANDROID_LOG_INFO, "STV", "STV: avisos adelantados %u de %u dato_errado=%u pisadas=%u sin_dato=%u (STV_AVISO_v1, debug.stv.ge.aviso)", g_avisoN, llamadas, g_avisoFallos, g_avisoPisadas, g_avisoSinDato);
+#endif
+	stvge::CandadoDL zonaDL("__GeAdelantarAviso");
+	if (g_avisoEnCurso >= 0 || !ge_pending_cb.empty() || stvge::HayTerminaciones())
+		return false;
+	const DisplayList *dl = gpu->StvListaActual();
+	if (!dl || dl->state != PSP_GE_DL_STATE_RUNNING || dl->pendingInterrupt || !dl->interruptsEnabled || dl->stall != 0 ||
+		dl->signal != PSP_GE_SIGNAL_NONE || dl->subIntrBase < 0 || dl->id >= 64 || g_avisada[dl->id].si)
+		return false;
+	auto it = g_avisoPrev.find(dl->startpc);
+	if (it == g_avisoPrev.end()) {
+		g_avisoSinDato++;
+		return false;
+	}
+	g_avisada[dl->id] = StvAvisada{ true, it->second.token, it->second.pc, dl->startpc, StvAvisoHash(dl->startpc, it->second.pc) };
+	g_avisoEnCurso = dl->id;
+	GeInterruptData intrdata;
+	intrdata.listid = dl->id;
+	intrdata.pc = it->second.pc;
+	intrdata.cmd = GE_CMD_FINISH;
+	ge_pending_cb.push_back(intrdata);
+	CoreTiming::ScheduleEvent(0, geInterruptEvent, (u64)dl->id << 32 | (u64)it->second.pc);
+	g_avisoN++;
+	return true;
 }
 
 void __GeWaitCurrentThread(GPUSyncType type, SceUID waitId, const char *reason) {

@@ -974,6 +974,14 @@ void EsperarAntesDeOcio() {
 	}
 	if (!enVuelo)
 		return;
+	// STV_AVISO_v1: en vez de esperar, darle al juego el aviso de fin que espera (ver sceGe.cpp).
+	static int cadaAviso = 0, aviso = 0;
+	if (cadaAviso++ % 256 == 0)
+		aviso = StvPropDef("debug.stv.ge.aviso", 0);
+	if (aviso != 0 && __GeAdelantarAviso()) {
+		stvtraza::Anotar('A');
+		return;
+	}
 	g_ocioEsperas.fetch_add(1, std::memory_order_relaxed);
 	stvtraza::Anotar('I');
 	EsperarIdleInterno(false, stvmed::R_GE_SYNC);

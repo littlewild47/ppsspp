@@ -156,6 +156,8 @@ public:
 	// STV_GE_THREAD_v1: true si alguna facilidad de debug exige ejecutar las listas inline en el EmuThread (SlowRunLoop,
 	// recorder y el dump de cuadro tienen afinidad con ese hilo). Cubre lo mismo que decide useFastRunLoop_ en
 	// ProcessDLQueue, para que una pasada del worker jamas caiga en el interprete lento.
+	// STV_AVISO_v1: la lista en curso. Con g_muDL tomado.
+	DisplayList *StvListaActual() { return currentList; }
 	bool StvGeExigeInline() const {
 		return dumpThisFrame_ || dumpNextFrame_ || recorder_.IsActive() ||
 			NeedsSlowInterpreter() || breakpoints_.HasBreakpoints() || resumingFromDebugBreak_;
