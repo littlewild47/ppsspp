@@ -1,3 +1,4 @@
+#include "GPU/Common/StvTraza.h"
 #include "Common/StvMedidor.h"
 #include "ppsspp_config.h"
 
@@ -604,9 +605,11 @@ u32 GPUCommon::EnqueueList(u32 listpc, u32 stall, int subIntrBase, PSPPointer<Ps
 	// Se publica que ESTE camino esta esperando, para que el worker pueda ceder
 	// a mitad de lista. Solo por este: es el unico auditado que no toca estado
 	// de GPU. Ver CederEnComando en StvGeThread.h.
+	stvtraza::Anotar('Q', listpc);
 	stvge::g_esperandoEncola.fetch_add(1, std::memory_order_relaxed);
 	stvge::CandadoGe candadoGe(stvmed::R_CAND_ENCOLA);  // STV_MEDIDOR_ESPERAS_v1
 	stvge::g_esperandoEncola.fetch_sub(1, std::memory_order_relaxed);
+	stvtraza::Anotar('q', stall);
 	stvge::CandadoDL testigoDL("EnqueueList");   // zona de contabilidad de listas (ver StvGeThread.h)
 	*runList = false;
 

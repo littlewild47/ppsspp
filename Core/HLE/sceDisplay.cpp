@@ -28,6 +28,7 @@
 #include <sys/time.h>
 #endif
 
+#include "GPU/Common/StvTraza.h"
 #include "Common/Data/Text/I18n.h"
 #include "Common/Data/Text/StringWriter.h"
 #include "Common/Profiler/Profiler.h"
@@ -878,6 +879,7 @@ static void StvVpsPorVblank() {
 }
 
 void hleEnterVblank(u64 userdata, int cyclesLate) {
+	stvtraza::Anotar('V');
 	// STV_GE_THREAD_v1: el latido del hilo del GE, una vez por vblank: relee la prop debug.stv.ge, drena terminaciones
 	// pendientes y conmuta de nivel si el worker esta idle. ANTES del interrupt de vblank, para que las terminaciones
 	// del cuadro queden agendadas antes de despertar al juego.
@@ -994,6 +996,9 @@ static int StvFpsCap() {
 void __DisplayFlip(int cyclesLate) {
 	// Runs on each vblank that hasn't flipped yet, and holds the frame-idle sleep.
 	PROFILE_THIS_SCOPE("flip");
+	stvtraza::Flip();
+	stvtraza::Anotar('F');
+	struct TzFin { ~TzFin() { stvtraza::Anotar('f'); } } tzFin;
 	if (!gpu) {
 		_dbg_assert_(gpu);
 		// Something has gone wrong.

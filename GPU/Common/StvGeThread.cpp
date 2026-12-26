@@ -37,6 +37,7 @@
 #include "Core/MIPS/MIPS.h"
 #include "Core/System.h"
 #include "GPU/Common/StvGeThread.h"
+#include "GPU/Common/StvTraza.h"
 #include "Common/StvProp.h"
 #include "GPU/GPU.h"
 #include "GPU/GPUCommon.h"
@@ -299,7 +300,9 @@ static void WorkerMain() {
 			RastreoCandado rastroPasada(kCandGe, "worker::pasada-vivo");
 			stvmed::Cronometro cPasada(stvmed::R_W_PASADA);
 			g_lockPasada = &ge;
+			stvtraza::Anotar('P', 0, true);
 			DLResult r = gpu->ProcessDLQueue();
+			stvtraza::Anotar('p', 0, true);
 			g_lockPasada = nullptr;
 			// DebugBreak es imposible aca: el dispatch degrada a inline
 			// cuando hay debugger/recorder activo (StvGeExigeInline).
@@ -836,6 +839,7 @@ static void CrearWorker() {
 // --- Ordenes y triggers ------------------------------------------------------
 
 static void PostearRun(uint64_t tick) {
+	stvtraza::Anotar('O');
 	{
 		RastreoCandado rastroCola(kCandCola, "g_muCola");
 	std::lock_guard<std::mutex> lk(g_muCola);
@@ -854,6 +858,7 @@ static void PostearRun(uint64_t tick) {
 
 void PostearInterrupt(int listid, uint32_t pc, uint64_t atTicks) {
 	RastreoCandado rastroCola(kCandCola, "g_muCola");
+	stvtraza::Anotar('T', pc, true);
 	std::lock_guard<std::mutex> lk(g_muCola);
 	g_terminaciones.push_back(Trigger{ Clase::Interrupt, listid, pc, atTicks });
 	g_triggers.fetch_add(1, std::memory_order_relaxed);
@@ -895,6 +900,7 @@ void Drenar() {
 	// el que el camino inline los habria emitido. Se ejecutan FUERA de
 	// g_muCola (regla de orden de candados del encabezado).
 	for (const Trigger &t : lote) {
+		stvtraza::Anotar(t.clase == Clase::Interrupt ? 'D' : 'd', (uint32_t)(t.atTicks / 333));
 		if (t.clase == Clase::Interrupt) {
 			__GeTriggerInterrupt(t.v1, t.v2, t.atTicks);
 		} else {
@@ -969,7 +975,9 @@ void EsperarAntesDeOcio() {
 	if (!enVuelo)
 		return;
 	g_ocioEsperas.fetch_add(1, std::memory_order_relaxed);
+	stvtraza::Anotar('I');
 	EsperarIdleInterno(false, stvmed::R_GE_SYNC);
+	stvtraza::Anotar('i');
 	Drenar();
 }
 
