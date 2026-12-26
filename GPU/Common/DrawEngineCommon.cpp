@@ -30,6 +30,7 @@
 #include "Core/System.h"
 #include "Core/Config.h"
 #include "GPU/GPUCommon.h"
+#include "GPU/Common/StvGeThread.h"  // STV_GE_THREAD_v1
 #include "GPU/Common/DrawEngineCommon.h"
 #include "GPU/Common/FramebufferManagerCommon.h"
 #include "GPU/GPUStateSIMDUtil.h"
@@ -1948,6 +1949,7 @@ void DrawEngineCommon::FlushQueuedDepth() {
 	if (!depthWorker_) {
 		return;
 	}
+	stvge::CandadoGe candadoGe;  // STV_GE_THREAD_v1: DrawSync/ListSync llegan desde el EmuThread
 	depthWorker_->Wait();
 	if (rasterTimeStart_ != 0.0) {
 		gpuStats.perFrame.msRasterTimeAvailable += time_now_d() - rasterTimeStart_;

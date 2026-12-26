@@ -2,6 +2,7 @@
 
 #include "VulkanFrameData.h"
 #include "Common/Log.h"
+#include "Common/StvMedidor.h"  // STV_MEDIDOR_ESPERAS_v1
 #include "Common/StringUtils.h"
 
 #if 0 // def _DEBUG
@@ -85,6 +86,7 @@ void FrameData::AcquireNextImage(VulkanContext *vulkan) {
 		// Not forever: a stuck compositor would hang the render thread, and on Android the UI thread joining
 		// it (ANR). A timeout skips presenting this frame. Older Android versions ignore the timeout.
 		const uint64_t timeoutNs = 2000000000ULL;  // 2 seconds.
+		stvmed::Cronometro c(stvmed::R_RD_ACQUIRE);  // STV: presentacion FIFO conteniendo al productor
 		res = vkAcquireNextImageKHR(vulkan->GetDevice(), vulkan->GetSwapchain(), timeoutNs, acquireSemaphore, (VkFence)VK_NULL_HANDLE, &curSwapchainImage);
 	}
 	switch (res) {
@@ -343,6 +345,7 @@ void FrameData::Submit(VulkanContext *vulkan, FrameSubmitType type, FrameDataSha
 
 	if (type == FrameSubmitType::Sync) {
 		// Hard stall of the GPU, not ideal, but necessary so the CPU has the contents of the readback.
+		stvmed::Cronometro c(stvmed::R_RD_READBACK);  // STV: la Mali vaciandose para un readback
 		vkWaitForFences(vulkan->GetDevice(), 1, &sharedData.readbackFence, true, UINT64_MAX);
 		vkResetFences(vulkan->GetDevice(), 1, &sharedData.readbackFence);
 		syncDone = true;

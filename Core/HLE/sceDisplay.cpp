@@ -48,6 +48,7 @@
 #include "Core/HLE/ErrorCodes.h"
 #include "Core/HLE/FunctionWrappers.h"
 #include "Core/HLE/sceDisplay.h"
+#include "Core/HLE/sceCtrl.h"
 #include "Core/HLE/sceKernel.h"
 #ifdef __ANDROID__
 #include <sys/system_properties.h>
@@ -61,13 +62,21 @@
 #include "Core/HLE/scePower.h"
 #include "Core/HLE/sceKernelThread.h"
 #include "Core/HLE/sceKernelInterrupt.h"
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#include <cstdlib>   // STV_FPSCAP_v1: atoi para leer la prop del techo
+#endif
 #include "Core/HW/Display.h"
 #include "Core/Util/PPGeDraw.h"
 #include "Core/RetroAchievements.h"
 #include "Core/ControlMapper.h"
 
 #include "GPU/GPU.h"
+#include "GPU/Common/StvGeThread.h"  // STV_GE_THREAD_v1
 #include "GPU/GPUState.h"
+#include "GPU/Common/GPUDebugInterface.h"  // STV_GEDUMP_v1
+#include "GPU/Debugger/Record.h"           // STV_GEDUMP_v1
+#include "Common/File/Path.h"
 #include "GPU/GPUCommon.h"
 #include "GPU/Common/FramebufferManagerCommon.h"
 #include "GPU/Common/PostShader.h"
@@ -192,6 +201,17 @@ static double frameTimePerFrame;
 static double fastForwardNextTime;
 // 2000%.
 constexpr double FAST_FORWARD_SKIP_FLIP_MAX_SPEED = 20.0;
+
+// STV_FPSCAP_v1: techo de cuadros PRESENTADOS (no de velocidad de emulacion).
+// credito = vblanks disponibles desde el ultimo cuadro presentado. Permite
+// techos no enteros (40 => 1,5 vblanks por cuadro, alternando 1 y 2).
+static double stvCapCredito;
+// FramebufferDirty() CONSUME la bandera del vfb (la lee y la pone en false).
+// Si el techo bloquea el flip despues de consultarla, el cuadro que el juego
+// ya habia terminado se pierde como señal y hay que esperar a que dibuje otro:
+// medido, eso hundia un 20 % del tiempo a 20 fps con el techo en 30. Retenemos
+// el aviso hasta que efectivamente se presente.
+static bool stvCapCuadroRetenido;
 
 const int PSP_DISPLAY_MODE_LCD = 0;
 
@@ -860,7 +880,12 @@ static void StvVpsPorVblank() {
 }
 
 void hleEnterVblank(u64 userdata, int cyclesLate) {
+	// STV_GE_THREAD_v1: el latido del hilo del GE, una vez por vblank: relee la prop debug.stv.ge, drena terminaciones
+	// pendientes y conmuta de nivel si el worker esta idle. ANTES del interrupt de vblank, para que las terminaciones
+	// del cuadro queden agendadas antes de despertar al juego.
+	stvge::PorVblank();
 	StvVpsPorVblank();
+	StvGrabadoraVblank();   // STV_GRABADORA_v1
 	// Counted per frame: Tools/profile_report.py compares a frame's length with the vblanks in it.
 	PROFILE_THIS_SCOPE("vblank");
 	int vbCount = userdata;
@@ -911,6 +936,7 @@ void hleEnterVblank(u64 userdata, int cyclesLate) {
 	g_controlMapper.UpdateAutoMovements(CoreTiming::GetGlobalTimeUs() / 1000000.0);
 
 	numVBlanksSinceFlip++;
+	stvCapCredito += 1.0;   // STV_FPSCAP_v1: un vblank mas de credito
 
 	// TODO: Should this be done here or in hleLeaveVblank?
 	if (framebufIsLatched) {
@@ -947,6 +973,26 @@ void __DisplaySetDisplayLayoutConfig(const DisplayLayoutConfig &config) {
 	g_displayLayoutConfigCached = config;
 }
 
+// STV_FPSCAP_v1: techo efectivo de cuadros presentados. 0 = sin techo.
+// La prop debug.stv.capfps PISA al ajuste del ini, para poder conmutar en
+// caliente durante una prueba sin entrar al menu (mismo patron que debug.stv.ge).
+// Se relee cada 0,5 s, no en cada cuadro.
+static int StvFpsCap() {
+#ifdef __ANDROID__
+	static double ultimaLectura = -1.0;
+	static int propCache = 0;
+	const double ahora = time_now_d();
+	if (ultimaLectura < 0.0 || ahora - ultimaLectura > 0.5) {
+		ultimaLectura = ahora;
+		char v[PROP_VALUE_MAX] = {0};
+		propCache = (__system_property_get("debug.stv.capfps", v) > 0) ? atoi(v) : 0;
+	}
+	if (propCache > 0)
+		return propCache;
+#endif
+	return g_Config.iSTVFpsCap;
+}
+
 void __DisplayFlip(int cyclesLate) {
 	// Runs on each vblank that hasn't flipped yet, and holds the frame-idle sleep.
 	PROFILE_THIS_SCOPE("flip");
@@ -978,11 +1024,40 @@ void __DisplayFlip(int cyclesLate) {
 		// NOTICE_LOG(Log::System, "Throttle: %d %d", (int)fastForwardSkipFlip, (int)postEffectRequiresFlip);
 	}
 
-	const bool fbDirty = gpu->FramebufferDirty();
+	// STV_FPSCAP_v1: el || va DESPUES a proposito — FramebufferDirty() tiene que
+	// llamarse igual para consumir la bandera del vfb; lo que agregamos es el
+	// cuadro que el techo retuvo en un vblank anterior.
+	const bool fbDirty = gpu->FramebufferDirty() || stvCapCuadroRetenido;
 
 	Draw::DrawContext *draw = gpu->GetDrawContext();
 
 	bool needFlip = fbDirty || noRecentFlip || postEffectRequiresFlip;
+
+	// STV_FPSCAP_v1: si todavia no toca presentar, tratamos este vblank como
+	// "no hay cuadro nuevo". Ese camino (DoFrameIdleTiming) ya existe y sabe
+	// esperar sin desacomodar el tiempo del audio, asi que el techo se apoya en
+	// el en vez de inventar una espera propia.
+	// No pisamos noRecentFlip (1 flip cada 10 vblanks): es el que evita que la
+	// pantalla quede congelada, y a 20 fps o mas nunca llega a dispararse.
+	const int stvCap = StvFpsCap();
+	if (stvCap > 0 && needFlip && !noRecentFlip) {
+		const double necesarios = 60.0 / (double)stvCap;
+		// Techo al credito: si el juego venia presentando MENOS que el techo, no
+		// queremos que acumule permisos y despues suelte una rafaga sin limitar.
+		if (stvCapCredito > necesarios)
+			stvCapCredito = necesarios;
+		if (stvCapCredito < necesarios - 0.001) {
+			needFlip = false;
+			stvCapCuadroRetenido = fbDirty;   // no perder el cuadro ya dibujado
+		} else {
+			stvCapCredito -= necesarios;
+			stvCapCuadroRetenido = false;
+		}
+	} else if (stvCap <= 0) {
+		stvCapCredito = 0.0;
+		stvCapCuadroRetenido = false;
+	}
+
 	if (!needFlip) {
 		// Okay, there's no new frame to draw, game might be sitting in a static loading screen
 		// or similar, and not long enough to trigger noRecentFlip. But audio may be playing, so we need to time still.
@@ -1082,6 +1157,10 @@ void __DisplayFlip(int cyclesLate) {
 		skipFrame = false;
 	}
 
+	// STV_GE_THREAD_v1: skipDrawReason lo lee el worker en cada draw/flush;
+	// el flip lo muta aca — bajo candado para que el cambio de veredicto de
+	// frameskip no parta una pasada al medio.
+	stvge::CandadoGe candadoGe(stvmed::R_CAND_FLIP);  // STV_MEDIDOR_ESPERAS_v1
 	if (skipFrame) {
 		// Tell the emulated GPU to skip the next frame.
 		gstate_c.skipDrawReason |= SKIPDRAW_SKIPFRAME;

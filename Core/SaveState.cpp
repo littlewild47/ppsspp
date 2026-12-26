@@ -41,6 +41,8 @@
 #include "Common/TimeUtil.h"
 
 #include "Core/SaveState.h"
+#include "Core/HLE/sceCtrl.h"
+#include "GPU/Common/StvGeThread.h"  // STV_GE_THREAD_v1
 #include "Core/Config.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
@@ -226,6 +228,10 @@ int g_screenshotFailures;
 	}
 
 	void SaveStart::DoState(PointerWrap &p) {
+		// STV_GE_THREAD_v1: la frontera del worker se cruza ANTES de serializar NADA (CoreTiming::DoState corre mas
+		// abajo, antes que la seccion del GPU): si no, los eventos que agenda el drenaje quedan fuera del archivo.
+		stvge::Barrera();
+
 		// Nothing may still be writing PSP memory while it's saved, or be left to write into what's loaded.
 		__UtilityWaitForIO();
 		__SasWaitForMix();
@@ -1329,11 +1335,16 @@ int g_screenshotFailures;
 					DeleteIfExists(job.undoPath);
 					RenameIfExists(job.path, job.undoPath);
 				} else {
-					DeleteIfExists(job.path);
+					// STV: en NATIVE la ranura NO se borra antes: rename(2) pisa de forma atomica. Borrarla dejaba
+					// la ranura VACIA ante un corte entre las dos operaciones, y le sacaba a ext4 el auto_da_alloc.
+					if (job.path.Type() != PathType::NATIVE)
+						DeleteIfExists(job.path);
 				}
 				if (!File::Rename(job.writePath, job.path)) {
 					ERROR_LOG(Log::SaveState, "Failed to move '%s' into place", job.writePath.c_str());
 					result = CChunkFileReader::ERROR_BAD_FILE;
+				} else {
+					File::SyncDirBestEffort(job.path.NavigateUp());
 				}
 			}
 			PostCompletion([job, result](bool callCallbacks) {
@@ -1474,6 +1485,8 @@ int g_screenshotFailures;
 
 			hasLoadedState = true;
 			ClearExceptionAfterLoad();
+			// STV_GRABADORA_v1: una grabacion armada arranca justo aca, con el reloj de la ranura.
+			StvGrabadoraTrasCarga();
 
 			if (op.slot >= 0)
 				message = SlotPrefix(op.slot) + message;

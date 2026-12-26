@@ -28,7 +28,20 @@
 #include "Core/HLE/HLE.h"
 #include "Core/HLE/ErrorCodes.h"
 #include "Core/HLE/FunctionWrappers.h"
+#include "Common/File/Path.h"
+#include "Common/File/FileUtil.h"
+#include <string>
+#include <vector>
+#include <cstdio>
+#include <cstring>
+#include <sys/system_properties.h>
+#include "Common/TimeUtil.h"
 #include "Core/HLE/sceCtrl.h"
+#include "Core/SaveState.h"
+#include "Core/ELF/ParamSFO.h"
+#include "Core/MemMap.h"
+#include "Core/MIPS/MIPS.h"
+#include <atomic>
 #include "Core/HLE/sceKernel.h"
 #include "Core/HLE/sceKernelThread.h"
 #include "Core/HLE/sceKernelInterrupt.h"
@@ -37,6 +50,7 @@
 #include "Core/MemMapHelpers.h"
 #include "Core/MIPS/MIPS.h"
 #include "Core/Replay.h"
+#include "Core/Config.h"
 #include "Core/Util/AudioFormat.h"  // for clamp_u8
 
 /* Index for the two analog directions */
@@ -121,6 +135,317 @@ static u32 ctrlUnsampledPresses = 0;
 // These buttons are not affected by rapid fire (neither is analog.)
 const u32 CTRL_EMU_RAPIDFIRE_MASK = CTRL_UP | CTRL_DOWN | CTRL_LEFT | CTRL_RIGHT;
 
+// STV F10b: disparador del sistema de Replay por propiedad de Android.
+// Sondea como mucho una vez por segundo (el latch corre 60+ veces por segundo).
+// STV F10b: reproduce una grabacion DESPLAZANDO sus marcas de tiempo al
+// momento actual del emulador.
+//
+// Por que hace falta: ReplayExecuteCtrl consume de una todos los eventos cuyo
+// timestamp ya paso (Core/Replay.cpp:358). Las marcas son el reloj del
+// emulador, que al cargar un savestate se restaura al valor guardado ahi y
+// despues avanza a velocidad variable. O sea que el momento en que uno manda
+// "reproducir" cae en un t distinto en cada corrida, y con las marcas crudas la
+// grabacion se aplica de golpe (o a destiempo). Desplazandolas, la jugada
+// empieza SIEMPRE medio segundo despues de la orden, sin importar cuando se
+// cargo la partida ni a que velocidad venia el emulador.
+//
+// Trabaja sobre los bytes crudos a proposito: ReplayItemHeader es privado de
+// Replay.cpp. El formato v1 es cabecera de 32 bytes + items de 17 (accion u8 +
+// timestamp u64 LE + 8 de union), y se verifica que el tamaño cierre antes de
+// tocar nada.
+static bool StvReplayReproducirDesplazado(const Path &ruta) {
+	FILE *f = File::OpenCFile(ruta, "rb");
+	if (!f)
+		return false;
+	fseek(f, 0, SEEK_END);
+	long tam = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	if (tam <= 32) { fclose(f); return false; }
+	std::vector<uint8_t> todo((size_t)tam);
+	size_t leidos = fread(todo.data(), 1, (size_t)tam, f);
+	fclose(f);
+	if (leidos != (size_t)tam)
+		return false;
+	if (memcmp(todo.data(), "PPREPLAY", 8) != 0) {
+		ERROR_LOG(Log::sceCtrl, "STVREPLAY: cabecera invalida");
+		return false;
+	}
+
+	const size_t CAB = 32, ITEM = 17;
+	const size_t cuerpo = todo.size() - CAB;
+	if (cuerpo % ITEM != 0) {
+		// Un replay con datos de disco trae items de tamaño variable; ese caso
+		// no se desplaza (se cae al camino normal) en vez de corromperlo.
+		ERROR_LOG(Log::sceCtrl, "STVREPLAY: %zu bytes de items no son multiplo de %zu; sin desplazar",
+			cuerpo, ITEM);
+		return ReplayExecuteFile(ruta);
+	}
+
+	std::vector<uint8_t> items(todo.begin() + CAB, todo.end());
+	const size_t n = items.size() / ITEM;
+	uint64_t minimo = UINT64_MAX;
+	for (size_t i = 0; i < n; ++i) {
+		uint64_t t;
+		memcpy(&t, &items[i * ITEM + 1], sizeof(t));
+		if (t < minimo) minimo = t;
+	}
+	const uint64_t ahora = CoreTiming::GetGlobalTimeUs();
+	const uint64_t base = ahora + 500000;   // medio segundo de margen
+	for (size_t i = 0; i < n; ++i) {
+		uint64_t t;
+		memcpy(&t, &items[i * ITEM + 1], sizeof(t));
+		t = base + (t - minimo);
+		memcpy(&items[i * ITEM + 1], &t, sizeof(t));
+	}
+	// Item ANALOG sintetico en el instante justo anterior al primero real, con
+	// los dos sticks CENTRADOS.
+	//
+	// Sin esto, el desplazamiento introduce un bug: durante el medio segundo de
+	// margen el lazo de ReplayExecuteCtrl no avanza (ningun timestamp vencio),
+	// pero igual hace `memcpy(analog, lastAnalog, ...)` incondicionalmente
+	// (Core/Replay.cpp:377). Y ReplayAbort() -- que corre justo antes -- deja
+	// lastAnalog en CERO (Replay.cpp:327), mientras el centro del stick del PSP
+	// es 128 (CTRL_ANALOG_CENTER). Resultado: ~30 cuadros con los dos sticks a
+	// fondo en diagonal arriba-izquierda, al principio de CADA reproduccion.
+	// Arruina justo lo que el desplazamiento venia a dar: un arranque limpio y
+	// repetible.
+	{
+		uint8_t centrado[ITEM] = {0};
+		centrado[0] = 1;                       // ReplayAction::ANALOG
+		const uint64_t t0 = base > 0 ? base - 1 : 0;
+		memcpy(&centrado[1], &t0, sizeof(t0));
+		centrado[9] = centrado[10] = centrado[11] = centrado[12] = 128;
+		items.insert(items.begin(), centrado, centrado + ITEM);
+	}
+	ERROR_LOG(Log::sceCtrl, "STVREPLAY: %zu eventos desplazados de t=%llu a t=%llu (+1 centrado)",
+		n, (unsigned long long)minimo, (unsigned long long)base);
+	return ReplayExecuteBlob(1, items);
+}
+
+// Los avisos salen por ERROR_LOG A PROPOSITO: el canal sceCtrl esta en nivel
+// error en este aparato, asi que INFO/WARN no se ven por logcat. No es un
+// error, es visibilidad -- bajarlo de nivel vuelve a dejar el instrumento mudo.
+static void StvReplayPoll() {
+	static double ultimo = 0.0;
+	const double ahora = time_now_d();
+	if (ahora - ultimo < 1.0)
+		return;
+	ultimo = ahora;
+
+	char v[PROP_VALUE_MAX] = {0};
+	if (__system_property_get("debug.stv.replay", v) <= 0 || v[0] == 0)
+		return;
+
+	static std::string previo;
+	if (previo == v)
+		return;   // ya se atendio esta orden
+	previo = v;
+
+	// La ruta TIENE que ser escribible por la app (uid del paquete), no por
+	// shell: /data/local/tmp es shell:shell 771 y PPSSPP corre como u0_aNN, o
+	// sea que ahi NO puede crear archivos (error cometido y medido: el guardado
+	// fallaba en silencio). El directorio de datos del propio juego si lo es.
+	// STV_REPLAY_RUTA_v1 (2026-09-30): la jugada vive en el MEMSTICK del propio paquete.
+	// Antes la ruta estaba fija a la carpeta del PPSSPP OFICIAL
+	// (/sdcard/Android/data/org.ppsspp.ppsspp/files): con el paquete org.ppsspp.ppsspp.stv
+	// Android no deja leer la carpeta de otra app ("STVREPLAY: NO se pudo cargar"), y con
+	// el memstick en la tarjeta de ROMs (modo eMMC) tampoco era su carpeta. El memstick
+	// lo publica el guardian en memstick_dir.txt; el banco escribe la jugada ahi.
+	const Path ruta = g_Config.memStickDirectory / "stv_replay.bin";
+	if (!strcmp(v, "grabar")) {
+		ReplayAbort();
+		ReplayBeginSave();
+		ERROR_LOG(Log::sceCtrl, "STVREPLAY: GRABANDO (soltar con: setprop debug.stv.replay guardar)");
+	} else if (!strcmp(v, "guardar")) {
+		if (ReplayIsSaving() && ReplayFlushFile(ruta)) {
+			ERROR_LOG(Log::sceCtrl, "STVREPLAY: guardado en %s", ruta.c_str());
+			ReplayAbort();
+		} else {
+			// NO se aborta: si el guardado fallo (permisos, disco), la
+			// grabacion sigue viva y se puede reintentar. Abortar aca fue
+			// exactamente lo que hizo perder una toma del usuario.
+			ERROR_LOG(Log::sceCtrl, "STVREPLAY: FALLO el guardado (grabacion NO abortada, se puede reintentar)");
+		}
+	} else if (!strcmp(v, "reproducir")) {
+		ReplayAbort();
+		if (StvReplayReproducirDesplazado(ruta)) {
+			ERROR_LOG(Log::sceCtrl, "STVREPLAY: REPRODUCIENDO %s", ruta.c_str());
+		} else {
+			ERROR_LOG(Log::sceCtrl, "STVREPLAY: NO se pudo cargar %s", ruta.c_str());
+		}
+	} else if (!strcmp(v, "parar")) {
+		ReplayAbort();
+		ERROR_LOG(Log::sceCtrl, "STVREPLAY: detenido");
+	}
+}
+
+// STV_GRABADORA_v1 (2026-10-18): GRABAR Y REPRODUCIR UNA JUGADA DESDE UNA RANURA.
+// Lo de arriba (debug.stv.replay) arranca cuando llega la orden, que se lee una vez por segundo de
+// reloj de pared: cada reproduccion caia unos cuadros corrida respecto de la partida y la pelea
+// divergia (medido el 2026-08-30: 58-69 % de pixeles distintos entre corridas). Aca grabar y
+// reproducir arrancan EN la carga de la ranura: el reloj del emulador vuelve al valor guardado y la
+// grabacion lleva su origen adentro (StvReplayBeginSaveAt), asi que cada boton cae en el mismo
+// instante emulado que en la toma.
+// La grabacion vive al lado de la ranura: <juego>_<ranura>.stvrec en PPSSPP_STATE.
+// Testigo de exactitud: con una grabacion activa, cada 60 vblanks sale por logcat una huella de la
+// RAM del PSP (STVGRAB: ... h=). Dos reproducciones identicas dan las mismas huellas linea a linea;
+// la primera distinta dice en que segundo divergieron.
+enum { STVGRAB_NADA = 0, STVGRAB_ARMADO_GRABAR, STVGRAB_GRABANDO, STVGRAB_ARMADO_REPRO, STVGRAB_REPRODUCIENDO };
+static std::atomic<int> stvGrabModo{ STVGRAB_NADA };
+static Path stvGrabRuta;
+static u32 stvGrabVblanks = 0;
+static char stvGrabLetra = '-';
+
+Path StvGrabadoraRuta(const std::string &prefijo, int ranura) {
+	return SaveState::GenerateSaveSlotPath(prefijo, ranura, "stvrec");
+}
+
+static void StvGrabadoraCargar(const std::string &prefijo, int ranura, int armado) {
+	std::lock_guard<std::mutex> guard(ctrlMutex);
+	ReplayAbort();
+	stvGrabRuta = StvGrabadoraRuta(prefijo, ranura);
+	stvGrabModo = armado;
+	ERROR_LOG(Log::sceCtrl, "STVGRAB: armado %s ranura %d (%s)", armado == STVGRAB_ARMADO_GRABAR ? "grabar" : "reproducir",
+		ranura + 1, stvGrabRuta.c_str());
+	SaveState::LoadSlot(prefijo, ranura, [](SaveState::Status status, std::string_view msg) {
+		if (status == SaveState::Status::FAILURE) {
+			stvGrabModo = STVGRAB_NADA;
+			ERROR_LOG(Log::sceCtrl, "STVGRAB: la ranura no cargo; nada armado");
+		}
+	});
+}
+
+void StvGrabadoraGrabar(const std::string &prefijo, int ranura) {
+	StvGrabadoraCargar(prefijo, ranura, STVGRAB_ARMADO_GRABAR);
+}
+
+void StvGrabadoraReproducir(const std::string &prefijo, int ranura) {
+	StvGrabadoraCargar(prefijo, ranura, STVGRAB_ARMADO_REPRO);
+}
+
+bool StvGrabadoraDetener() {
+	std::lock_guard<std::mutex> guard(ctrlMutex);
+	bool ok = true;
+	if (stvGrabModo == STVGRAB_GRABANDO) {
+		const size_t n = StvReplayItems();
+		ok = ReplayFlushFile(stvGrabRuta);
+		ERROR_LOG(Log::sceCtrl, ok ? "STVGRAB: guardada %s (%zu eventos, %u vblanks)" : "STVGRAB: FALLO el guardado de %s (%zu eventos, %u vblanks)",
+			stvGrabRuta.c_str(), n, stvGrabVblanks);
+	} else if (stvGrabModo == STVGRAB_REPRODUCIENDO) {
+		ERROR_LOG(Log::sceCtrl, "STVGRAB: reproduccion detenida a mano (%u vblanks)", stvGrabVblanks);
+	}
+	ReplayAbort();
+	stvGrabModo = STVGRAB_NADA;
+	return ok;
+}
+
+int StvGrabadoraEstado() {
+	switch (stvGrabModo.load()) {
+	case STVGRAB_ARMADO_GRABAR: case STVGRAB_GRABANDO: return 1;
+	case STVGRAB_ARMADO_REPRO: case STVGRAB_REPRODUCIENDO: return 2;
+	default: return 0;
+	}
+}
+
+// Desde SaveState::Process, en el hilo del emulador, con la ranura recien cargada.
+void StvGrabadoraTrasCarga() {
+	std::lock_guard<std::mutex> guard(ctrlMutex);
+	const u64 t0 = CoreTiming::GetGlobalTimeUs();
+	switch (stvGrabModo.load()) {
+	case STVGRAB_ARMADO_GRABAR:
+		StvReplayBeginSaveAt(t0);
+		stvGrabModo = STVGRAB_GRABANDO;
+		stvGrabVblanks = 0;
+		stvGrabLetra = 'g';
+		ERROR_LOG(Log::sceCtrl, "STVGRAB: GRABANDO desde t0=%llu", (unsigned long long)t0);
+		break;
+	case STVGRAB_ARMADO_REPRO:
+		if (StvReplayExecuteFileAt(stvGrabRuta, t0)) {
+			stvGrabModo = STVGRAB_REPRODUCIENDO;
+			stvGrabVblanks = 0;
+			stvGrabLetra = 'r';
+			ERROR_LOG(Log::sceCtrl, "STVGRAB: REPRODUCIENDO %s desde t0=%llu (%zu eventos)", stvGrabRuta.c_str(),
+				(unsigned long long)t0, StvReplayItems());
+		} else {
+			stvGrabModo = STVGRAB_NADA;
+			ERROR_LOG(Log::sceCtrl, "STVGRAB: NO se pudo leer %s", stvGrabRuta.c_str());
+		}
+		break;
+	case STVGRAB_GRABANDO:
+	case STVGRAB_REPRODUCIENDO:
+		// Otra carga en medio de una grabacion: la toma ya no parte de su ranura.
+		ReplayAbort();
+		stvGrabModo = STVGRAB_NADA;
+		ERROR_LOG(Log::sceCtrl, "STVGRAB: cancelada por otra carga de ranura (no se guardo nada)");
+		break;
+	default:
+		break;
+	}
+}
+
+// La misma grabadora por adb, para el banco: `setprop debug.stv.grab grabar:N|reproducir:N|detener[:etiqueta]`
+// (N = ranura contando desde 1, como en el menu; cambiar la etiqueta repite la orden). Se lee una vez por
+// segundo de pared desde el vblank, FUERA de ctrlMutex (el latch lo tiene tomado y StvGrabadoraCargar lo toma).
+// La prop sobrevive al proceso: la orden que ya estaba al arrancar el juego es de la sesion anterior (medido:
+// relanzar el juego re-ejecutaba el ultimo "reproducir"). __CtrlInit la toma como vista. Tomarla en la primera
+// lectura del vblank no servia: si el arranque tarda (crear 304 pipelines de la cache), una orden nueva mandada
+// antes de la primera lectura quedaba tragada (medido en f203).
+static std::string stvGrabPrevio;
+
+void StvGrabadoraTomarOrdenVieja() {
+	char v[PROP_VALUE_MAX] = {0};
+	__system_property_get("debug.stv.grab", v);
+	stvGrabPrevio = v;
+}
+
+static void StvGrabadoraPoll() {
+	static double ultimo = 0.0;
+	const double ahora = time_now_d();
+	if (ahora - ultimo < 1.0)
+		return;
+	ultimo = ahora;
+	char v[PROP_VALUE_MAX] = {0};
+	if (__system_property_get("debug.stv.grab", v) <= 0 || v[0] == 0)
+		return;
+	if (stvGrabPrevio == v)
+		return;
+	stvGrabPrevio = v;
+	const std::string orden(v);
+	const std::string prefijo = SaveState::GetGamePrefix(g_paramSFO);
+	int ranura = 0;
+	if (orden.rfind("grabar:", 0) == 0 && (ranura = atoi(orden.c_str() + 7)) >= 1) {
+		StvGrabadoraGrabar(prefijo, ranura - 1);
+	} else if (orden.rfind("reproducir:", 0) == 0 && (ranura = atoi(orden.c_str() + 11)) >= 1) {
+		StvGrabadoraReproducir(prefijo, ranura - 1);
+	} else if (orden.rfind("detener", 0) == 0) {
+		StvGrabadoraDetener();
+	} else {
+		ERROR_LOG(Log::sceCtrl, "STVGRAB: orden desconocida '%s'", v);
+	}
+}
+
+// Desde hleEnterVblank. Huella: FNV-1a de una palabra cada 256 bytes de la RAM del PSP (~0,1 ms).
+void StvGrabadoraVblank() {
+	StvGrabadoraPoll();
+	const int modo = stvGrabModo.load();
+	if (modo != STVGRAB_GRABANDO && modo != STVGRAB_REPRODUCIENDO)
+		return;
+	++stvGrabVblanks;
+	if (stvGrabVblanks % 60 != 0)
+		return;
+	u32 h = 2166136261u;
+	const u8 *base = Memory::GetPointerUnchecked(PSP_GetKernelMemoryBase());
+	const u32 tam = Memory::g_MemorySize;
+	for (u32 i = 0; i + 4 <= tam; i += 256) {
+		u32 w;
+		memcpy(&w, base + i, 4);
+		h = (h ^ w) * 16777619u;
+	}
+	h = (h ^ currentMIPS->pc) * 16777619u;
+	ERROR_LOG(Log::sceCtrl, "STVGRAB: %c v=%u t=%llu h=%08x", stvGrabLetra, stvGrabVblanks,
+		(unsigned long long)CoreTiming::GetGlobalTimeUs(), h);
+}
+
 static void __CtrlUpdateLatch()
 {
 	std::lock_guard<std::mutex> guard(ctrlMutex);
@@ -131,7 +456,33 @@ static void __CtrlUpdateLatch()
 	if (emuRapidFire && emuRapidFireToggle)
 		buttons &= CTRL_EMU_RAPIDFIRE_MASK;
 
+	// STV F10b (2026-08-30): GANCHO DE GRABACION/REPRODUCCION DE ENTRADA.
+	// POR QUE: el banco de pruebas medía una carga que NO era la del problema
+	// (mandaba el stick hacia adelante: eso corre, no pelea) y encima ni
+	// siquiera cargaba la partida. Para medir hace falta una carga que sea a la
+	// vez REPRODUCIBLE y REPRESENTATIVA: la unica forma es grabar al usuario
+	// jugando de verdad y reproducir ESO.
+	// El sistema de Replay de PPSSPP ya hace exactamente eso y engancha aca
+	// mismo, en el punto donde el juego lee el mando, asi que la reproduccion
+	// es determinista CUADRO A CUADRO. Lo unico que faltaba era un disparador:
+	// upstream solo lo expone por el WebSocket del depurador.
+	// NO se usa sendevent/uinput a proposito: leccion del proyecto
+	// (herramientas-iteracion-caliente) — sendevent NO llega a un dispositivo
+	// tomado con EVIOCGRAB, y un informe de agente llego a "validar" clicks que
+	// nunca ocurrieron.
+	// Uso:  setprop debug.stv.replay grabar      (empieza a grabar)
+	//       setprop debug.stv.replay guardar     (vuelca a /data/local/tmp/stv_replay.bin)
+	//       setprop debug.stv.replay reproducir  (carga ese archivo y lo ejecuta)
+	//       setprop debug.stv.replay ""          (nada)
+	// Se relee 1 vez por segundo: cero costo en el camino caliente.
+	StvReplayPoll();
 	ReplayApplyCtrl(buttons, ctrlCurrent.analog, t);
+	// STV_GRABADORA_v1: al aplicar el ultimo evento, la reproduccion devuelve el mando.
+	if (stvGrabModo == STVGRAB_REPRODUCIENDO && StvReplayTerminado()) {
+		ERROR_LOG(Log::sceCtrl, "STVGRAB: fin de la reproduccion (%u vblanks); el mando vuelve al jugador", stvGrabVblanks);
+		ReplayAbort();
+		stvGrabModo = STVGRAB_NADA;
+	}
 
 	// Copy in the current data to the current buffer.
 	ctrlBufs[ctrlBuf] = ctrlCurrent;
@@ -437,6 +788,7 @@ static void __CtrlTimerUpdate(u64 userdata, int cyclesLate)
 }
 
 void __CtrlInit() {
+	StvGrabadoraTomarOrdenVieja();   // STV_GRABADORA_v1
 	ctrlTimer = CoreTiming::RegisterEvent("CtrlSampleTimer", __CtrlTimerUpdate);
 
 	ctrlIdleReset = -1;

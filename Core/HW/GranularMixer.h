@@ -56,6 +56,12 @@ public:
 	int Underruns() const { return underruns_; }
 	int Overruns() const { return overruns_; }
 
+	// STV F10b: descartar el audio en vuelo (cambio de juego, carga de
+	// savestate). Sin esto, System_AudioClear solo limpiaba el resampler
+	// clasico y hasta ~61 ms del audio ANTERIOR se reproducian sobre la
+	// escena nueva. Ver Core/HW/GranularMixer.cpp.
+	void Clear();
+
 	static constexpr u32 GRANULE_SIZE = 256;
 
 private:
@@ -110,6 +116,7 @@ private:
 
 	float m_fade_volume = 1.0;
 	int underruns_ = 0;
+	double lastUnderrunLog_ = 0.0;   // STV F10b: limite de tasa del log de underrun
 	int overruns_ = 0;
 	int queuedGranulesMin_ = 10000;
 	int queuedGranulesMax_ = 0;

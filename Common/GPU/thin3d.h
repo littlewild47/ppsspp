@@ -298,6 +298,8 @@ enum class ReadbackMode {
 
 constexpr uint32_t MAX_TEXTURE_SLOTS = 3;
 
+class Framebuffer;  // STV_ZCOMPARTIDO_v1: FramebufferDesc::stvZCompartir
+
 struct FramebufferDesc {
 	int width;
 	int height;
@@ -306,6 +308,7 @@ struct FramebufferDesc {
 	int multiSampleLevel;  // 0 = 1xaa, 1 = 2xaa, and so on.
 	bool z_stencil;
 	const char *tag;  // For graphics debuggers
+	Framebuffer *stvZCompartir = nullptr;  // STV_ZCOMPARTIDO_v1: usar el depth de este framebuffer (mismo tamaño, sin MSAA)
 };
 
 // Binary compatible with D3D11 viewport.
@@ -906,6 +909,19 @@ public:
 	// In Vulkan, this sets the LOAD_OP or the STORE_OP (depending on stage) of the current render pass instance to DONT_CARE.
 	// channels is a bitwise combination of Aspect::COLOR, DEPTH and STENCIL.
 	virtual void InvalidateFramebuffer(FBInvalidationStage stage, Aspect aspects) {}
+	// STV_AUTOTEX_ALTERNA_v1: rectangulo de color escrito en un framebuffer desde la ultima limpieza
+	// (pixeles x1,y1,x2,y2). Solo Vulkan lo lleva; sin soporte devuelve false y el llamador no alterna.
+	virtual bool StvSucioSoportado() const { return false; }
+	virtual bool StvSucio(Framebuffer *fb, int r[4]) { return false; }
+	virtual void StvSucioLimpiar(Framebuffer *fb) {}
+	// STV_REINTERP_PARCIAL_v1: si src y dst son pareja de alias sincronizada y dst no se escribio desde
+	// entonces, devuelve true y el rectangulo de src escrito desde la sincronizacion (vacio: r[2] <= r[0]).
+	virtual bool StvAliasParcial(Framebuffer *src, Framebuffer *dst, int r[4]) { return false; }
+	// STV_ZCOMPARTIDO_v1: a y b usan la MISMA imagen de depth.
+	virtual bool StvZCompartido(Framebuffer *a, Framebuffer *b) { return false; }
+	// STV_FUSION_LUZ_v1: retomar el paso de `anterior` descartando el paso vacio de `actual` (solo Vulkan).
+	virtual bool StvVolverAlPaso(Framebuffer *anterior, Framebuffer *actual) { return false; }
+	virtual void StvAliasSincronizado(Framebuffer *src, Framebuffer *dst) {}
 
 	// Draws so far in the current render pass, or -1 if the backend doesn't know. Zero means starting another
 	// pass here costs no store and reload of the current target on a tiled GPU.

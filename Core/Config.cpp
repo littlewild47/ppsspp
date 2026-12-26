@@ -1000,6 +1000,13 @@ static constexpr ConfigSetting graphicsSettings[] = {
 		.Label(I18NCat::GRAPHICS, "Smart 2D texture filtering"),
 	ConfigSetting("InternalResolution", SETTING(g_Config, iInternalResolution), &DefaultInternalResolution, CfgFlag::PER_GAME | CfgFlag::REPORT)
 		.Label(I18NCat::GRAPHICS, "Rendering Resolution").Choices(internalResolutionNames).OnChanged(&OnInternalResolutionChanged),
+	// STV_ESCALA_v1: ver Config.h.
+	ConfigSetting("STVEscala", SETTING(g_Config, iStvEscala), 0, CfgFlag::PER_GAME),
+	ConfigSetting("STVFbsReducidos", SETTING(g_Config, sStvFbsReducidos), "", CfgFlag::PER_GAME),  // STV_FBESCALA_v1
+	ConfigSetting("STVFbsEscala", SETTING(g_Config, iStvFbsEscala), 100, CfgFlag::PER_GAME),
+	ConfigSetting("STVZCompartido", SETTING(g_Config, bStvZCompartido), false, CfgFlag::PER_GAME),  // STV_ZCOMPARTIDO_v1
+	ConfigSetting("STVWorkerGE", SETTING(g_Config, bStvWorkerGE), false, CfgFlag::PER_GAME)
+		.Label(I18NCat::GRAPHICS, "GE thread on another core (STV)"),
 	ConfigSetting("AndroidHwScale", SETTING(g_Config, iAndroidHwScale), 0, CfgFlag::DEFAULT)
 		.Label(I18NCat::GRAPHICS, "Display Resolution (HW scaler)").Choices(androidHwScaleNames).OnChanged(&OnAndroidHwScaleChanged),
 	ConfigSetting("HighQualityDepth", SETTING(g_Config, bHighQualityDepth), true, CfgFlag::PER_GAME | CfgFlag::REPORT),
@@ -1007,6 +1014,9 @@ static constexpr ConfigSetting graphicsSettings[] = {
 		.Label(I18NCat::GRAPHICS, "Frame Skipping").Choices(frameSkipNames),
 	ConfigSetting("AutoFrameSkip", SETTING(g_Config, bAutoFrameSkip), false, CfgFlag::PER_GAME | CfgFlag::REPORT)
 		.Label(I18NCat::GRAPHICS, "Auto FrameSkip").OnChanged(&OnAutoFrameSkipChanged),
+	// STV_FPSCAP_v1: techo de cuadros presentados, por juego. 0 = sin techo.
+	ConfigSetting("STVFpsCap", SETTING(g_Config, iSTVFpsCap), 0, CfgFlag::PER_GAME | CfgFlag::REPORT)
+		.Label(I18NCat::GRAPHICS, "Frame rate cap (STV)"),
 	ConfigSetting("StereoRendering", SETTING(g_Config, bStereoRendering), false, CfgFlag::PER_GAME)
 		.Label(I18NCat::GRAPHICS, "Stereo rendering"),
 	// Of the default, 6.5 cm at the game's world scale (compatvr.ini).
@@ -1348,6 +1358,13 @@ static constexpr const char *touchButtonStyleNames[] = { "Classic", "Thin border
 static constexpr ConfigSetting controlSettings[] = {
 	ConfigSetting("HapticFeedback", SETTING(g_Config, bHapticFeedback), false, CfgFlag::PER_GAME)
 		.Label(I18NCat::CONTROLS, "HapticFeedback", "Haptic Feedback (vibration)"),
+	// STV_CONTROLES_v1: globales (NO por juego): deciden como se tratan los mapeos por juego.
+	ConfigSetting("STVControlesGlobales", SETTING(g_Config, bStvControlesGlobales), true, CfgFlag::DEFAULT)
+		.Label(I18NCat::CONTROLS, "One mapping for all games (STV)"),
+	ConfigSetting("STVMenuFijo", SETTING(g_Config, bStvMenuFijo), true, CfgFlag::DEFAULT)
+		.Label(I18NCat::CONTROLS, "Menus: A accepts, B goes back (STV)"),
+	ConfigSetting("STVGrabadora", SETTING(g_Config, bStvGrabadora), false, CfgFlag::DEFAULT)   // STV_GRABADORA_v1
+		.Label(I18NCat::DEVELOPER, "Record and replay inputs from the pause menu (STV)"),
 	
 #if PPSSPP_PLATFORM(WINDOWS)
 	ConfigSetting("IgnoreWindowsKey", SETTING(g_Config, bIgnoreWindowsKey), false, CfgFlag::PER_GAME)
@@ -2067,6 +2084,20 @@ void Config::ForceDefaultTouchLayout() {
 // * Save the game-specific settings to the game-specific ini file.
 // * Then, save the NON-game-specific settings ONLY to the regular ini file!
 bool Config::Save(const char *saveReason) {
+	// STV: candado. Config::Save escribe a un .tmp de nombre FIJO y despues lo
+	// renombra; dos hilos a la vez abren el MISMO inodo, se pisan desde offset
+	// 0, y el segundo termina escribiendo dentro del ini ya publicado por el
+	// primero. Queda un ini con dos volcados entrelazados -- justo la perdida
+	// de configuracion que el guardado en pause vino a evitar.
+	//
+	// Se volvio alcanzable HOY: ahora hay tres hilos que llaman aca --
+	// NativeApp.pause (hilo de Java, en cada HOME), el renameCallback del
+	// savestate (hilo del emulador) y GameSettingsScreen::onFinish (hilo de
+	// render) -- y el primero se dispara en la via NORMAL de salir del juego en
+	// esta consola.
+	static std::mutex guardadoMutex;
+	std::lock_guard<std::mutex> bloqueo(guardadoMutex);
+
 	double startTime = time_now_d();
 	if (!IsFirstInstance()) {
 		// TODO: Should we allow saving config if started from a different directory?
@@ -2514,6 +2545,20 @@ bool Config::DeleteGameConfig(std::string_view gameId) {
 	return true;
 }
 
+// STV_PERGAME_GUARDA_v2: valor de una clave como lo escribiria el ini (para comparar sin tipos).
+static std::string StvValorTexto(const ConfigSetting &setting, const ConfigBlock *block) {
+	IniFile tmp;
+	Section *sec = tmp.GetOrCreateSection("stv");
+	setting.WriteToIniSection(block, sec);
+	std::string v;
+	sec->Get(setting.IniKey(), &v);
+	return v;
+}
+
+static std::string StvClaveFoto(const ConfigSectionMeta &meta, const ConfigSetting &setting) {
+	return std::string(meta.section) + "/" + std::string(setting.IniKey());
+}
+
 bool Config::SaveGameConfig(const std::string &gameId, std::string_view titleForComment) {
 	if (gameId.empty()) {
 		return false;
@@ -2542,16 +2587,75 @@ bool Config::SaveGameConfig(const std::string &gameId, std::string_view titleFor
 		top->AddComment(StringFromFormat("Game config for %s - %.*s", gameId.c_str(), STR_VIEW(titleForComment)));
 	}
 
+	// STV_PERGAME_GUARDA_v2: las claves que el usuario CAMBIO en esta sesion (contra la foto tomada
+	// al cargar el ini por juego). Se calcula ANTES de PreSaveCleanup, que retoca valores.
+	std::map<std::string, bool> stvCambiadas;
+	if (!stvFotoJuego_.empty()) {
+		for (const ConfigSectionMeta &meta : g_sectionMeta) {
+			// Las posiciones del control tactil las INICIALIZA el juego al crear la pantalla (despues de
+			// cargar el ini): no son cambios del usuario. Medido: 30 claves "cambiadas" sin tocar nada.
+			if (meta.section.substr(0, 13) == "TouchControls")
+				continue;
+			for (size_t j = 0; j < meta.settingsCount; j++) {
+				if (!meta.settings[j].PerGame())
+					continue;
+				auto it = stvFotoJuego_.find(StvClaveFoto(meta, meta.settings[j]));
+				if (it != stvFotoJuego_.end() && it->second != StvValorTexto(meta.settings[j], meta.configBlock))
+					stvCambiadas[it->first] = true;
+			}
+		}
+	}
+
 	PreSaveCleanup();
 
 	// Do all the actual saving.
+	//
+	// STV: solo se escriben las claves QUE YA ESTABAN en este ini por juego.
+	//
+	// Antes se volcaban las 271 claves PER_GAME de una, con el valor que
+	// hubiera en RAM. Efecto medido: el ini de fabrica de God of War trae UNA
+	// clave (263 bytes) y el del aparato tiene 605 (14,7 kB) -- un snapshot
+	// congelado. Desde ese momento el ini GLOBAL queda muerto para ese titulo,
+	// en silencio y para siempre, porque el por-juego pisa todo.
+	//
+	// Es la causa raiz de tres problemas que se venian parcheando por separado:
+	// STVEscala puesto en el global y pisado por el por-juego, BloomHack en 3
+	// contra 0, y el AutoLoadSaveState en 0 que hizo que el banco midiera la
+	// pantalla de titulo durante una sesion entera.
+	//
+	// Y se agravo al agregar el guardado en NativeApp.pause: cada HOME
+	// re-congelaba el snapshot.
+	//
+	// STV_PERGAME_GUARDA_v2 (arco GoS 1:1 STV, 2026-10-01): y TAMBIEN las que el usuario cambio en esta
+	// sesion. Sin esto, un ajuste PER_GAME que el ini por juego no traia (la resolucion de Ghost of
+	// Sparta, cuyo ini de fabrica solo tiene BloomHack) se perdia en silencio: el guardado global
+	// saltea las PER_GAME cuando hay ini por juego, y este no las escribia por no estar. Cada partida
+	// volvia a arrancar con el x2 del global.
+	int stvAgregadas = 0;
 	for (const ConfigSectionMeta &meta : g_sectionMeta) {
-		Section *section = iniFile.GetOrCreateSection(meta.section);
+		Section *section = iniFile.GetSection(meta.section);
 		ConfigBlock *configBlock = meta.configBlock;
 		for (size_t j = 0; j < meta.settingsCount; j++) {
-			if (meta.settings[j].PerGame()) {
-				meta.settings[j].WriteToIniSection(configBlock, section);
-			}
+			if (!meta.settings[j].PerGame())
+				continue;
+			std::string yaEstaba;
+			const bool estaba = section && section->Get(meta.settings[j].IniKey(), &yaEstaba);
+			if (!estaba && !stvCambiadas.count(StvClaveFoto(meta, meta.settings[j])))
+				continue;   // no estaba y no se toco: la decide el ini global
+			if (!section)
+				section = iniFile.GetOrCreateSection(meta.section);
+			meta.settings[j].WriteToIniSection(configBlock, section);
+			if (!estaba)
+				stvAgregadas++;
+		}
+	}
+	if (stvAgregadas)
+		ERROR_LOG(Log::Loader, "STVPERGAME: %d clave(s) cambiada(s) en la sesion agregada(s) al ini por juego %s", stvAgregadas, gameId.c_str());
+	// La foto pasa a ser lo guardado: un segundo guardado no vuelve a contar lo mismo.
+	for (const ConfigSectionMeta &meta : g_sectionMeta) {
+		for (size_t j = 0; j < meta.settingsCount; j++) {
+			if (meta.settings[j].PerGame() && !stvFotoJuego_.empty())
+				stvFotoJuego_[StvClaveFoto(meta, meta.settings[j])] = StvValorTexto(meta.settings[j], meta.configBlock);
 		}
 	}
 
@@ -2571,6 +2675,16 @@ bool Config::SaveGameConfig(const std::string &gameId, std::string_view titleFor
 
 	KeyMap::SaveToIni(iniFile);
 	iniFile.Save(fullIniFilePath);
+	// STV_CONTROLES_v1: con un solo mapeo, el que esta activo (el general, o lo que el usuario cambio dentro del
+	// juego) se guarda TAMBIEN en controls.ini. Sin esto, un cambio hecho con un juego abierto quedaba solo en el
+	// ini de ese juego (asi quedo el de Ghost of Sparta) y los demas seguian con el viejo.
+	if (bStvControlesGlobales) {
+		IniFile controllerIniFile;
+		controllerIniFile.Load(controllerIniFilename_);
+		KeyMap::SaveToIni(controllerIniFile);
+		if (controllerIniFile.Save(controllerIniFilename_))
+			ERROR_LOG(Log::Loader, "STVCONTROLES: mapeo guardado en el general (%s) desde el juego %s", controllerIniFilename_.c_str(), gameId.c_str());
+	}
 
 	INFO_LOG(Log::Config, "Game-specific config saved: '%s'", fullIniFilePath.c_str());
 
@@ -2629,7 +2743,14 @@ bool Config::LoadGameConfig(const std::string &gameId) {
 		}
 	}
 
-	KeyMap::LoadFromIni(iniFile);
+	// STV_CONTROLES_v1: con un solo mapeo, el [ControlMapping] del ini del juego se ignora y manda controls.ini
+	// (los ini por juego guardan una copia del mapeo activo en cada guardado: siete juegos tenian el viejo).
+	if (bStvControlesGlobales) {
+		LoadStandardControllerIni();
+		ERROR_LOG(Log::Loader, "STVCONTROLES: el juego %s usa el mapeo general (controls.ini)", gameId.c_str());
+	} else {
+		KeyMap::LoadFromIni(iniFile);
+	}
 
 	if (!appendedConfigFileName_.ToString().empty() &&
 		std::find(appendedConfigUpdatedGames_.begin(), appendedConfigUpdatedGames_.end(), gameId) == appendedConfigUpdatedGames_.end()) {
@@ -2640,6 +2761,15 @@ bool Config::LoadGameConfig(const std::string &gameId) {
 
 	PostLoadCleanup();
 
+	// STV_PERGAME_GUARDA_v2: foto de las PER_GAME tal como quedaron al cargar (global + por juego).
+	stvFotoJuego_.clear();
+	for (const ConfigSectionMeta &meta : g_sectionMeta) {
+		for (size_t j = 0; j < meta.settingsCount; j++) {
+			if (meta.settings[j].PerGame())
+				stvFotoJuego_[StvClaveFoto(meta, meta.settings[j])] = StvValorTexto(meta.settings[j], meta.configBlock);
+		}
+	}
+
 	DEBUG_LOG(Log::Config, "Game-specific config loaded: %s", gameId_.c_str());
 	return true;
 }
@@ -2649,6 +2779,7 @@ void Config::UnloadGameConfig() {
 
 	// Leave game-specific mode.
 	gameId_.clear();
+	stvFotoJuego_.clear();  // STV_PERGAME_GUARDA_v2
 
 	// Reload all settings from the main ini file.
 	IniFile iniFile;

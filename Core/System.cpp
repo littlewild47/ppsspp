@@ -83,6 +83,7 @@
 #include "Core/Util/RecentFiles.h"
 #include "Common/ExceptionHandlerSetup.h"
 #include "GPU/GPUCommon.h"
+#include "GPU/Common/StvGeThread.h"  // STV_GE_THREAD_v1
 #include "GPU/Debugger/Playback.h"
 #include "GPU/Debugger/RecordFormat.h"
 #include "UI/DiscordIntegration.h"
@@ -796,6 +797,7 @@ void CPU_Shutdown(bool success) {
 
 	// The GPU outlives memory (GPU_Shutdown comes later), so it must stop writing to it now.
 	if (gpu) {
+		stvge::EsperarIdle();  // STV_GE_THREAD_v1
 		gpu->FlushPendingDrawing();
 	}
 

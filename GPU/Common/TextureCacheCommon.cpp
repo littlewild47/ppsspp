@@ -1546,13 +1546,13 @@ VirtualFramebuffer *TextureCacheCommon::SetTextureFramebuffer(const AttachCandid
 }
 
 bool TextureCacheCommon::GetFramebufferTextureDebug(const VirtualFramebuffer *vfb, RasterChannel channel, GPUDebugBuffer &buffer) {
-	u8 sf = vfb->renderScaleFactor;
-	int x = gstate_c.curTextureXOffset * sf;
-	int y = gstate_c.curTextureYOffset * sf;
-	int desiredW = gstate.getTextureWidth(0) * sf;
-	int desiredH = gstate.getTextureHeight(0) * sf;
-	int w = std::min(desiredW, vfb->bufferWidth * sf - x);
-	int h = std::min(desiredH, vfb->bufferHeight * sf - y);
+	const float sf = vfb->renderScaleFactor;  // STV_ESCALA_v1
+	int x = StvEscalarDim(gstate_c.curTextureXOffset, sf);
+	int y = StvEscalarDim(gstate_c.curTextureYOffset, sf);
+	int desiredW = StvEscalarDim(gstate.getTextureWidth(0), sf);
+	int desiredH = StvEscalarDim(gstate.getTextureHeight(0), sf);
+	int w = std::min(desiredW, StvEscalarDim(vfb->bufferWidth, sf) - x);
+	int h = std::min(desiredH, StvEscalarDim(vfb->bufferHeight, sf) - y);
 
 	bool retval;
 	if (channel == RASTER_DEPTH) {
@@ -1694,11 +1694,11 @@ void TextureCacheCommon::LoadClut(u32 clutAddr, u32 loadBytes, GPURecord::Record
 			const int totalPixelsOffset = clutRenderOffset_ / fb_bpp;
 			const int clutYOffset = totalPixelsOffset / chosenFramebuffer->fb_stride;
 			const int clutXOffset = totalPixelsOffset % chosenFramebuffer->fb_stride;
-			const int scale = chosenFramebuffer->renderScaleFactor;
+			const float scale = chosenFramebuffer->renderScaleFactor;  // STV_ESCALA_v1
 
 			// Copy the pixels to our temp clut, scaling down if needed and wrapping.
 			framebufferManager_->BlitUsingRaster(
-				chosenFramebuffer->fbo, clutXOffset * scale, clutYOffset * scale, (clutXOffset + 512.0f) * scale, (clutYOffset + 1.0f) * scale,
+				chosenFramebuffer->fbo, StvEscalarDim(clutXOffset, scale), StvEscalarDim(clutYOffset, scale), StvEscalarDim(clutXOffset + 512.0f, scale), StvEscalarDim(clutYOffset + 1.0f, scale),
 				dynamicClutTemp_, 0.0f, 0.0f, 512.0f, 1.0f, 
 				false, scale, framebufferManager_->Get2DPipeline(DRAW2D_COPY_COLOR_RECT2LIN), "copy_clut_to_temp");
 
@@ -2746,7 +2746,7 @@ void TextureCacheCommon::ApplyTextureFramebuffer(VirtualFramebuffer *framebuffer
 		int texWidth = framebuffer->bufferWidth;
 		if (needsDepthXSwizzle) {
 			texWidth = RoundToNextPowerOf2(framebuffer->bufferWidth);
-			depalWidth = texWidth * framebuffer->renderScaleFactor;
+			depalWidth = StvEscalarDim(texWidth, framebuffer->renderScaleFactor);  // STV_ESCALA_v1
 			gstate_c.Dirty(DIRTY_UVSCALEOFFSET);
 		}
 		// Twice as wide, so a texture stretched 2x into a 16-bit view samples one output pixel per render pixel.

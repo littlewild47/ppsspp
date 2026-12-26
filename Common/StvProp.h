@@ -47,9 +47,3 @@ inline void StvVramEscrita(unsigned addr, unsigned bytes) {
 	if (v.size() < 4096) v.push_back({ addr, bytes }); else v.back() = { 0x04000000u, 0x00200000u };  // desborde: toda la VRAM
 	StvVramGen()++;
 }
-
-// STV_VARY_PACK_v1: empaquetar textura+niebla en una varying vec4 (Vulkan). Se decide UNA vez por
-// proceso (debug.stv.vpack, defecto 0: medido en vivo sin ganancia, 2026-10-02) y lo consultan el generador de VS y el de FS: tienen que coincidir.
-// La compilacion con culling por geometry shader no lo usa (ese GS espera los nombres separados).
-inline bool &StvVaryPackGS() { static bool g = false; return g; }
-inline bool StvVaryPack() { static int v = -1; if (v < 0) v = StvPropDef("debug.stv.vpack", 0); return v == 1 && !StvVaryPackGS(); }

@@ -28,6 +28,7 @@
 #include "Core/Font/PGF.h"
 
 #include "GPU/GPUCommon.h"
+#include "GPU/Common/StvGeThread.h"  // STV_GE_THREAD_v1
 
 // These fonts, created by JPCSP's ttf2pgf (PPSSPP shipped them as stand-ins for the firmware's fonts
 // once), point every glyph at metric table entry 0, which doesn't fit any of them. The real libfont
@@ -836,6 +837,8 @@ void PGF::DrawCharacter(const GlyphImage *image, int clipX, int clipY, int clipW
 
 	if (gpu && renderX1 < renderX2 && renderY1 < renderY2) {
 		// The game may reuse this glyph buffer as a texture immediately after drawing it.
+		stvge::Barrera();  // STV_GE_THREAD_v1: esto corre en el EmuThread
+		stvge::CandadoGe candadoGe;
 		gpu->Flush();
 	}
 

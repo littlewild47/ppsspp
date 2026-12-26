@@ -73,6 +73,10 @@ void System_AudioGetDebugStats(char *buf, size_t bufSize) {
 
 void System_AudioClear() {
 	g_resampler.Clear();
+	// STV F10b: el granular tambien tiene audio en vuelo. Se limpian los DOS
+	// sin mirar el modo activo: limpiar el que no esta en uso no cuesta nada y
+	// evita que un cambio de modo en caliente arrastre audio viejo.
+	g_granular.Clear();
 }
 
 void System_AudioPushSamples(const int32_t *audio, int numSamples, float volume) {
@@ -84,5 +88,6 @@ void System_AudioPushSamples(const int32_t *audio, int numSamples, float volume)
 		}
 	} else {
 		g_resampler.Clear();
+		g_granular.Clear();   // STV F10b: idem, ver System_AudioClear
 	}
 }

@@ -130,6 +130,23 @@ bool IsDirectoryWritable(const Path &path);
 // Set or clear a file's read-only-ness, which is what a FAT read-only attribute maps onto.
 // Returns false where the platform can't express it - notably Android content URIs.
 bool SetFileWritable(const Path &filename, bool writable);
+// STV: baja a disco el CONTENIDO de un archivo abierto (fflush + fsync).
+// fflush solo vacia el bufer de stdio hacia el nucleo; lo que garantiza que
+// los bytes llegaron al medio es el fsync. Devuelve false si el sync fallo,
+// pero el que llama NUNCA debe convertir eso en un error de la operacion:
+// una escritura que ya salio bien sigue estando bien aunque el fsync falle.
+bool SyncFileHandle(FILE *f);
+
+// STV: intenta bajar a disco la ENTRADA DE DIRECTORIO (el rename), no el
+// contenido. Solo hace algo con rutas NATIVE. Es best-effort y no devuelve
+// nada a proposito, porque esta API no sabe sobre que monta la ruta:
+// la vista general de /sdcard va por el FUSE de MediaProvider (libfuse_jni
+// NO implementa pf_fsyncdir: ahi el fsync del directorio no es verificable),
+// PERO Android/data/<paquete> — donde vive el memstick de esta consola — es
+// ext4 DIRECTO (verificado F11b en mountinfo de un proceso de app): en esa
+// ruta el fsyncdir se honra y el rename+fsyncdir es durabilidad real.
+// La red de fondo en ambos casos: fsync del ARCHIVO + auto_da_alloc de ext4.
+void SyncDirBestEffort(const Path &path);
 
 // Opens ini file (cheats, texture replacements etc.)
 // TODO: Belongs in System or something.

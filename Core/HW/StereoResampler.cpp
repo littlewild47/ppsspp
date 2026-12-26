@@ -273,6 +273,19 @@ int StereoResampler::Mix(s16 *samples, unsigned int numSamples, bool consider_fr
 			// int missing = numSamples * 2 - currentSample;
 			// ILOG("Resampler underrun: %d (numSamples: %d, currentSample: %d)", missing, numSamples, currentSample / 2);
 			underrunCount_++;
+			// STV F10b (2026-08-29): mismo rastro que el granular, para poder
+			// comparar los DOS mixers con la misma metrica. Sin esto, el modo
+			// clasico no deja ninguna huella y un A/B contra el granular seria
+			// comparar un numero contra un silencio. Limite de tasa 500 ms:
+			// corre en el hilo del callback de audio.
+			{
+				const double ahora = time_now_d();
+				if (ahora - lastUnderrunLog_ >= 0.5) {
+					WARN_LOG(Log::Audio, "STVAUDIO: underrun #%d (clasico, faltaron %d de %d muestras)",
+						underrunCount_, (int)(numSamples * 2 - currentSample), (int)(numSamples * 2));
+					lastUnderrunLog_ = ahora;
+				}
+			}
 			break;
 		}
 		u32 indexR2 = indexR + 2; //next sample
@@ -293,6 +306,15 @@ int StereoResampler::Mix(s16 *samples, unsigned int numSamples, bool consider_fr
 	outputSampleCount_ += mixed;
 
 	// Padding with the last value to reduce clicking
+	// STV F10b (2026-08-28): los canales estaban CRUZADOS. buffer_ es
+	// intercalado L,R,L,R (indice par = izquierdo, impar = derecho: lo fija el
+	// lazo de arriba, que lee l1 en indexR y r1 en indexR+1) e indexR es
+	// siempre PAR. El codigo tomaba s[0] de indexR-1 (IMPAR = derecho) y lo
+	// escribia en samples[currentSample] (PAR = izquierdo de salida), y al
+	// reves con s[1]. O sea: durante todo el relleno de underrun el estereo
+	// quedaba invertido, sumando un salto de imagen al click que este padding
+	// existe para disimular. Se nota con audio panoramizado (un disparo a la
+	// derecha se rellena en el canal contrario).
 	short s[2];
 	// The last frame consumed starts at indexR - 2, left first.
 	s[0] = buffer_[(indexR - 2) & INDEX_MASK];

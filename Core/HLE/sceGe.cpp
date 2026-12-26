@@ -41,8 +41,43 @@
 #include "Core/HLE/KernelWaitHelpers.h"
 #include "GPU/GPUState.h"
 #include "GPU/GPUCommon.h"
+#include <optional>
+
+#include "Common/StvMedidor.h"
+#include "GPU/Common/StvGeThread.h"  // STV_GE_THREAD_v1
 
 static const int LIST_ID_MAGIC = 0x35000000;
+
+// STV_GE_THREAD_v1: el punto unico por el que se continua la cola de listas.
+// Reemplaza a los gpu->ProcessDLQueue() sueltos de las syscalls y del handler
+// de interrupcion: nivel 0 ejecuta inline identico a upstream; nivel 1 postea
+// la orden al worker y espera la terminacion aca mismo; nivel 2 postea y
+// vuelve. El camino hleSplitSyscallOverGe es de debugger (ShouldSplitOverGe ==
+// NeedsSlowInterpreter() || breakpoints): se conserva tal cual, con una
+// barrera previa por si la palanca del debugger se prendio con una pasada del
+// worker en vuelo — el split ejecuta ProcessDLQueue en el EmuThread via
+// CORE_RUNNING_GE y no puede convivir con el worker.
+static void ProcessDLQueueFromSyscall();
+
+static void StvGeDespacharCola(bool permitirSplit) {
+	// SIN guarda fina A PROPOSITO: esta funcion no toca el estado protegido
+	// (solo despacha), y sostener el fino aca seria mortal — Barrera() ESPERA a
+	// que el worker termine, y el worker necesita el fino para terminar.
+	// El inventario me la marco por error de atribucion; verificado con awk
+	// sobre el cuerpo real: 0 accesos a ge_pending_cb.
+	if (stvge::NivelActivo() == 0 || gpu->StvGeExigeInline()) {
+		stvge::Barrera();
+		if (permitirSplit) {
+			ProcessDLQueueFromSyscall();
+		} else if (gpu->ProcessDLQueue() == DLResult::DebugBreak) {
+			// There's no syscall to split over the GE here, so if the GE debugger stops the list, the core
+			// loop takes it from there.
+			Core_EnterGeSteppingOutsideSyscall();
+		}
+		return;
+	}
+	stvge::DespacharProcessDLQueue();
+}
 
 static PspGeCallbackData ge_callback_data[16];
 static bool ge_used_callbacks[16] = {0};
@@ -81,6 +116,33 @@ public:
 	GeIntrHandler() : IntrHandler(PSP_GE_INTR) {}
 
 	bool run(PendingInterrupt& pend) override {
+		// STV_GE_THREAD_v1: este cuerpo lee y ESCRIBE dls[] (dl->state =
+		// COMPLETED) mientras el worker puede estar corriendo otra lista:
+		// candado hasta antes del despacho final, que se suelta explicitamente
+		// porque el despacho en nivel 1 espera al worker (deadlock si lo
+		// tuvieramos tomado). Los returns tempranos lo sueltan por RAII.
+		// STV_MEDIDOR: esta toma NO pasa por CandadoGe, asi que el medidor no la
+		// veia y su costo aparecia como "resto" — el campo que existe justo para
+		// declarar lo que no se cronometra. La traza off-CPU la señalo como EL
+		// sitio de bloqueo mas grande del EmuThread (21,9 % de su tiempo dormido,
+		// contra 1,24 % de todas las tomas instrumentadas juntas). Se cronometra
+		// con la misma ranura que el resto del camino de interrupciones.
+		// LA GANANCIA: con el candado fino activo NO se toma el grueso, asi que
+		// este hilo deja de esperar la pasada del worker (2,45 ms) y espera solo
+		// las fronteras (microsegundos). Con la valvula apagada se toman los dos
+		// y el comportamiento es el de hoy.
+		std::optional<stvge::RastreoCandado> rastroVivo;
+		std::unique_lock<std::recursive_mutex> candadoGe(stvge::g_mu, std::defer_lock);
+		if (stvge::NivelActivo() != 0 && !stvge::DLFinoActivo()) {
+			stvge::RastreoCandado rastro(stvge::kCandGe, "GeIntrHandler");
+			stvmed::Cronometro c(stvmed::R_CAND_INTERRUPT);
+			candadoGe.lock();
+			rastroVivo.emplace(stvge::kCandGe, "GeIntrHandler-vivo");
+		}
+		// Zona de contabilidad de listas: el testigo cuenta entradas y, sobre
+		// todo, ENTRADAS CONCURRENTES. Con el candado grueso debe dar 0.
+		stvge::CandadoDL testigoDL("GeIntr::run");
+
 		if (ge_pending_cb.empty()) {
 			// sceGeBreak(1) got there first.  If interrupts were off, this one had already been raised.
 			DEBUG_LOG(Log::sceGe, "Ignoring GE interrupt, nothing pending anymore");
@@ -166,6 +228,13 @@ public:
 		}
 
 		ge_pending_cb.pop_front();
+		// EL CUARTO CICLO, cazado por el rastreador de orden de candados:
+		// InterruptEnd puede necesitar el candado GRUESO (su rama rara), y este
+		// manejador ya tiene el FINO tomado -> g_muDL -> g_mu, contra el
+		// g_mu -> g_muDL del worker. Se suelta el fino ANTES de llamarla: la
+		// contabilidad de esta funcion ya esta hecha a esta altura, y
+		// InterruptEnd toma por su cuenta lo que necesite, en el orden correcto.
+		testigoDL.soltar();
 		gpu->InterruptEnd(intrdata.listid);
 		// Seen in GoW.
 		if (subintr >= 0) {
@@ -177,11 +246,13 @@ public:
 		if (gpu->IsStoppedAtDebugBreak()) {
 			return false;
 		}
-		// There's no syscall to split over the GE here, so if the GE debugger stops the list, the core
-		// loop takes it from there.
-		if (gpu->ProcessDLQueue() == DLResult::DebugBreak) {
-			Core_EnterGeSteppingOutsideSyscall();
+		// STV_GE_THREAD_v1: sin split (aca no hay syscall que partir). Los candados se sueltan ANTES: el despacho puede
+		// esperar al worker.
+		testigoDL.soltar();       // el fino se suelta acá SIEMPRE
+		if (candadoGe.owns_lock()) {
+			candadoGe.unlock();   // el grueso, solo si se llego a tomar
 		}
+		StvGeDespacharCola(false);
 		return false;
 	}
 
@@ -191,6 +262,20 @@ public:
 			ERROR_LOG(Log::sceGe, "GE interrupt finished with nothing pending");
 			return;
 		}
+		// STV_GE_THREAD_v1: mismo esquema que run() — candado sobre el estado,
+		// soltado antes del despacho final.
+		// LA GANANCIA: con el candado fino activo NO se toma el grueso, asi que
+		// este hilo deja de esperar la pasada del worker (2,45 ms) y espera solo
+		// las fronteras (microsegundos). Con la valvula apagada se toman los dos
+		// y el comportamiento es el de hoy.
+		std::optional<stvge::RastreoCandado> rastroVivo;
+		std::unique_lock<std::recursive_mutex> candadoGe(stvge::g_mu, std::defer_lock);
+		if (stvge::NivelActivo() != 0 && !stvge::DLFinoActivo()) {
+			stvmed::Cronometro c(stvmed::R_CAND_INTERRUPT);   // STV_MEDIDOR: ver run()
+			candadoGe.lock();
+		}
+		stvge::CandadoDL testigoDL("GeIntr::handleResult");   // ver run()
+
 		GeInterruptData intrdata = ge_pending_cb.front();
 		ge_pending_cb.pop_front();
 		if (!gpu->IsValidListId(intrdata.listid)) {
@@ -225,6 +310,13 @@ public:
 			break;
 		}
 
+		// EL CUARTO CICLO, cazado por el rastreador de orden de candados:
+		// InterruptEnd puede necesitar el candado GRUESO (su rama rara), y este
+		// manejador ya tiene el FINO tomado -> g_muDL -> g_mu, contra el
+		// g_mu -> g_muDL del worker. Se suelta el fino ANTES de llamarla: la
+		// contabilidad de esta funcion ya esta hecha a esta altura, y
+		// InterruptEnd toma por su cuenta lo que necesite, en el orden correcto.
+		testigoDL.soltar();
 		gpu->InterruptEnd(intrdata.listid);
 
 		// TODO: This is called from __KernelReturnFromInterrupt which does a bunch of stuff afterwards.
@@ -233,7 +325,16 @@ public:
 		// we are already being extremely inaccurate by blasting the full display list here instead of running
 		// it in the background in parallel with the CPU.
 		// So, when debugging is active, we'll just use hleSplitSyscallOverGe.
-		ProcessDLQueueFromSyscall();
+		// LLAVES OBLIGATORIAS. Sin ellas el if cubria SOLO la primera linea y el
+		// unlock corria siempre: con la valvula encendida el grueso nunca se
+		// toma, asi que era un unlock sobre un candado no poseido ->
+		// std::system_error y el proceso muerto. Lo metio una edicion
+		// automatica mia y la sangria lo disimulaba.
+		testigoDL.soltar();       // el fino se suelta acá SIEMPRE
+		if (candadoGe.owns_lock()) {
+			candadoGe.unlock();   // el grueso, solo si se llego a tomar
+		}
+		StvGeDespacharCola(true);  // STV_GE_THREAD_v1
 	}
 };
 
@@ -321,6 +422,14 @@ void __GeShutdown() {
 }
 
 bool __GeTriggerSync(GPUSyncType type, int id, u64 atTicks) {
+	// STV_GE_THREAD_v1: en el worker no se toca CoreTiming (no es thread-safe
+	// y es territorio del EmuThread). Se postea el descriptor con los MISMOS
+	// argumentos y el drenaje ejecuta este mismo cuerpo en el EmuThread. El
+	// true replica el retorno del camino inline (nadie lo consume aca).
+	if (stvge::EnWorker()) {
+		stvge::PostearSync(type, id, atTicks);
+		return true;
+	}
 	u64 userdata = (u64)id << 32 | (u64)type;
 	s64 future = atTicks - CoreTiming::GetTicks(currentMIPS);
 	if (type == GPU_SYNC_DRAW) {
@@ -348,6 +457,19 @@ void __GeCancelRaisedInterrupts(bool interruptRunning) {
 }
 
 bool __GeTriggerInterrupt(int listid, u32 pc, u64 atTicks) {
+	stvge::CandadoDL zonaDL("__GeTriggerInterrupt");   // contabilidad de listas
+	// STV_GE_THREAD_v1: idem __GeTriggerSync. En v1.20.4 esta funcion devuelve
+	// true INCONDICIONALMENTE (verificado: no hay camino que devuelva false),
+	// asi que Execute_End puede tomar su rama pendingInterrupt en el worker
+	// sin esperar al drenaje: la decision no depende del kernel. Nota: el cmd
+	// se lee de memoria emulada (pc - 4) recien al drenar; un juego que
+	// reescriba su lista bajo una interrupcion pendiente veria la palabra
+	// nueva, igual que en la PSP real donde la interrupcion tambien llega
+	// despues de ejecutada la lista.
+	if (stvge::EnWorker()) {
+		stvge::PostearInterrupt(listid, pc, atTicks);
+		return true;
+	}
 	GeInterruptData intrdata;
 	intrdata.listid = listid;
 	intrdata.pc = pc;
@@ -358,6 +480,19 @@ bool __GeTriggerInterrupt(int listid, u32 pc, u64 atTicks) {
 	u64 userdata = (u64)listid << 32 | (u64) pc;
 	CoreTiming::ScheduleEvent(atTicks - CoreTiming::GetTicks(currentMIPS), geInterruptEvent, userdata);
 	return true;
+}
+
+// STV_GE_OCIO_v1: hay algun hilo emulado dormido en sceGeDrawSync/sceGeListSync
+// esperando una terminacion. Solo EmuThread (las listas las tocan el wait y
+// __GeTriggerSync, que en modo worker se drena en el EmuThread).
+bool __GeHayHilosEsperando() {
+	if (!drawWaitingThreads.empty())
+		return true;
+	for (const auto &kv : listWaitingThreads) {
+		if (!kv.second.empty())
+			return true;
+	}
+	return false;
 }
 
 void __GeWaitCurrentThread(GPUSyncType type, SceUID waitId, const char *reason) {
@@ -435,7 +570,7 @@ u32 sceGeListEnQueue(MIPSState *mips, u32 listAddress, u32 stallAddress, int cal
 	if ((int)listID >= 0)
 		listID = LIST_ID_MAGIC ^ listID;
 	if (runList) {
-		ProcessDLQueueFromSyscall();
+		StvGeDespacharCola(true);  // STV_GE_THREAD_v1
 	}
 	hleEatCycles(490);
 	hleCoreTimingForceCheck();
@@ -456,7 +591,7 @@ u32 sceGeListEnQueueHead(MIPSState *mips, u32 listAddress, u32 stallAddress, int
 	if ((int)listID >= 0)
 		listID = LIST_ID_MAGIC ^ listID;
 	if (runList) {
-		ProcessDLQueueFromSyscall();
+		StvGeDespacharCola(true);  // STV_GE_THREAD_v1
 	}
 	hleEatCycles(480);
 	hleCoreTimingForceCheck();
@@ -480,7 +615,7 @@ static int sceGeListUpdateStallAddr(u32 displayListID, u32 stallAddress) {
 	bool runList;
 	int retval = gpu->UpdateStall(LIST_ID_MAGIC ^ displayListID, stallAddress, &runList);
 	if (runList) {
-		ProcessDLQueueFromSyscall();
+		StvGeDespacharCola(true);  // STV_GE_THREAD_v1
 	}
 	return hleNoLog(retval);
 }
@@ -515,7 +650,7 @@ static int sceGeContinue() {
 	bool runList;
 	int ret = gpu->Continue(&runList);
 	if (runList) {
-		ProcessDLQueueFromSyscall();
+		StvGeDespacharCola(true);  // STV_GE_THREAD_v1
 	}
 	hleEatCycles(220);
 	hleReSchedule("ge continue");
@@ -601,6 +736,10 @@ static int sceGeUnsetCallback(u32 cbID) {
 // Points to 512 32-bit words, where we can probably layout the context however we want
 // unless some insane game pokes it and relies on it...
 u32 sceGeSaveContext(u32 ctxAddr) {
+	// STV_GE_THREAD_v1: BusyDrawing toma el candado del GE adentro. Si vuelve
+	// false, la cola quedo vacia CON el candado tomado, o sea el worker
+	// termino su pasada y no puede arrancar otra sin que ESTE hilo lo
+	// despierte: el gstate.Save de abajo no necesita candado propio.
 	if (gpu->BusyDrawing()) {
 		// Real error code.
 		return hleLogWarning(Log::sceGe, -1, "lists in process, aborting");
@@ -618,6 +757,9 @@ u32 sceGeSaveContext(u32 ctxAddr) {
 }
 
 u32 sceGeRestoreContext(u32 ctxAddr) {
+	// STV_GE_THREAD_v1: mismo razonamiento que sceGeSaveContext — worker
+	// probadamente idle tras BusyDrawing()==false; ReapplyGfxState ademas
+	// toma el candado por su cuenta.
 	if (gpu->BusyDrawing()) {
 		return hleLogWarning(Log::sceGe, SCE_KERNEL_ERROR_BUSY, "lists in process, aborting");
 	}

@@ -12,6 +12,12 @@
 #include "Common/GPU/Vulkan/VulkanAlloc.h"
 #include "Common/GPU/Vulkan/VulkanContext.h"
 #include "Common/GPU/Vulkan/VulkanRenderManager.h"
+#include "ext/vma/vk_mem_alloc.h"  // STV_VMA_BLOQUES_v1: stats del asignador a logcat
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#include <android/log.h>
+#endif
+#include "Common/StvMedidor.h"  // STV_MEDIDOR_ESPERAS_v1
 
 #include "Common/LogReporting.h"
 #include "Common/Thread/ThreadUtil.h"
@@ -911,12 +917,14 @@ void VulkanRenderManager::CompileThreadFunc() {
 
 void VulkanRenderManager::RenderThreadFunc() {
 	SetCurrentThreadName("VulkanRenderMan");
+	stvmed::MarcarRol(stvmed::ROL_RENDER);  // STV_MEDIDOR_ESPERAS_v1
 	while (true) {
 		_dbg_assert_(useRenderThread_);
 
 		// Pop a task of the queue and execute it.
 		VKRRenderThreadTask *task = nullptr;
 		{
+			stvmed::Cronometro c(stvmed::R_RD_COLA);  // STV: render thread OCIOSO (espera legitima)
 			std::unique_lock<std::mutex> lock(pushMutex_);
 			while (renderThreadQueue_.empty()) {
 				pushCondVar_.wait(lock);
@@ -1004,6 +1012,30 @@ void VulkanRenderManager::BeginFrame(bool enableProfiling, bool enableLogProfile
 		}
 	}
 	VkDevice device = vulkan_->GetDevice();
+#ifdef __ANDROID__
+	{	// STV_VMA_BLOQUES_v1: estadisticas del asignador a logcat, cada N
+		// cuadros, por prop (debug.stv.vmalog=N; 0 o ausente = apagado). Es el
+		// instrumento para medir la holgura (blocks - alloc) sin el overlay, que
+		// solo se lee al crear el proceso.
+		static int stvVmaCadencia = 0;
+		char v[PROP_VALUE_MAX] = {0};
+		int n = (__system_property_get("debug.stv.vmalog", v) > 0) ? atoi(v) : 0;
+		if (n > 0 && ++stvVmaCadencia >= n) {
+			stvVmaCadencia = 0;
+			VmaTotalStatistics st;
+			vmaCalculateStatistics(vulkan_->Allocator(), &st);
+			VmaBudget budgets[VK_MAX_MEMORY_HEAPS];
+			vmaGetHeapBudgets(vulkan_->Allocator(), budgets);
+			uint64_t uso = 0;
+			for (uint32_t i = 0; i < vulkan_->GetMemoryProperties().memoryHeapCount; i++) uso += budgets[i].usage;
+			__android_log_print(ANDROID_LOG_INFO, "STV", "STVVMA alloc=%lluMB/%u bloques=%lluMB/%u holgura=%lluMB uso_heap=%lluMB",
+				(unsigned long long)(st.total.statistics.allocationBytes >> 20), st.total.statistics.allocationCount,
+				(unsigned long long)(st.total.statistics.blockBytes >> 20), st.total.statistics.blockCount,
+				(unsigned long long)((st.total.statistics.blockBytes - st.total.statistics.allocationBytes) >> 20),
+				(unsigned long long)(uso >> 20));
+		}
+	}
+#endif
 
 	int curFrame = vulkan_->GetCurFrame();
 	FrameData &frameData = frameData_[curFrame];
@@ -1013,6 +1045,7 @@ void VulkanRenderManager::BeginFrame(bool enableProfiling, bool enableLogProfile
 	// we are not allowed to wait from another thread here..
 	if (useRenderThread_) {
 		PROFILE_THIS_SCOPE("wait_submit");
+		stvmed::Cronometro c(stvmed::R_FENCE_CV);  // STV: espera a que el render thread haya submiteado
 		std::unique_lock<std::mutex> lock(frameData.fenceMutex);
 		while (!frameData.readyForFence) {
 			frameData.fenceCondVar.wait(lock);
@@ -1031,6 +1064,7 @@ void VulkanRenderManager::BeginFrame(bool enableProfiling, bool enableLogProfile
 	// Makes sure the very last command buffer from the frame before the previous has been fully executed.
 	{
 		PROFILE_THIS_SCOPE("wait_gpu");
+		stvmed::Cronometro c(stvmed::R_FENCE_VK);  // STV: la GPU del cuadro de hace iInflightFrames
 		if (vkWaitForFences(device, 1, &frameData.fence, true, UINT64_MAX) == VK_ERROR_DEVICE_LOST) {
 			_assert_msg_(false, "Device lost in vkWaitForFences");
 		}
@@ -1082,7 +1116,7 @@ void VulkanRenderManager::BeginFrame(bool enableProfiling, bool enableLogProfile
 				uint64_t timestampDiffMask = validBits == 64 ? 0xFFFFFFFFFFFFFFFFULL : ((1ULL << validBits) - 1);
 				std::stringstream str;
 
-				char line[256];
+				char line[1024];
 				totalGPUTimeMs_.Update(((double)((queryResults[numQueries - 1] - queryResults[0]) & timestampDiffMask) * timestampConversionFactor));
 				totalGPUTimeMs_.Format(line, sizeof(line));
 				str << line;
@@ -1096,6 +1130,16 @@ void VulkanRenderManager::BeginFrame(bool enableProfiling, bool enableLogProfile
 				str << line;
 				snprintf(line, sizeof(line), "Resource deletions: %d\n", vulkan_->GetLastDeleteCount());
 				str << line;
+				{	// STV: hueco de GPU entre el ultimo timestamp del cuadro anterior y el primero
+					// de este (los pases suman menos que el cuadro: ¿donde esta el resto?), y el
+					// periodo de pared entre BeginFrame consecutivos para compararlo.
+					static uint64_t stvUltimoTs = 0; static double stvUltimoWall = 0.0;
+					double gap = stvUltimoTs ? (double)((queryResults[0] - stvUltimoTs) & timestampDiffMask) * timestampConversionFactor : 0.0;
+					double periodo = stvUltimoWall > 0.0 ? (frameBeginTime - stvUltimoWall) * 1000.0 : 0.0;
+					stvUltimoTs = queryResults[numQueries - 1]; stvUltimoWall = frameBeginTime;
+					snprintf(line, sizeof(line), "STV gapPrev: %0.3f ms  periodoWall: %0.3f ms\n", gap, periodo);
+					str << line;
+				}
 				for (int i = 0; i < numQueries - 1; i++) {
 					uint64_t diff = (queryResults[i + 1] - queryResults[i]) & timestampDiffMask;
 					double milliseconds = (double)diff * timestampConversionFactor;
@@ -1112,12 +1156,35 @@ void VulkanRenderManager::BeginFrame(bool enableProfiling, bool enableLogProfile
 					str << line;
 				}
 				frameData.profile.profileSummary = str.str();
+#ifdef __ANDROID__
+				{	// STV: volcado del perfil por pase a logcat, 1 de cada 60 cuadros, por prop.
+					static int stvCadencia = 0;
+					char v[PROP_VALUE_MAX] = {0};
+					// STV_GEDUMP_v1: debug.stv.gpuprof.cada = cada cuantos cuadros (defecto 60; el banco de
+					// volcado usa 5 para tener cientos de muestras del MISMO cuadro).
+					static int stvCada = -1;
+					if (stvCada < 0) { char c[PROP_VALUE_MAX] = {0}; stvCada = (__system_property_get("debug.stv.gpuprof.cada", c) > 0 && atoi(c) > 0) ? atoi(c) : 60; }
+					if (__system_property_get("debug.stv.gpuprof", v) > 0 && v[0] == '1' && ++stvCadencia >= stvCada) {
+						stvCadencia = 0;
+						__android_log_print(ANDROID_LOG_INFO, "STV", "STVGPUPROF INICIO cuadro=%llu", (unsigned long long)frameId);
+						std::string resumen = frameData.profile.profileSummary;
+						size_t ini = 0;
+						while (ini < resumen.size()) {
+							size_t fin = resumen.find('\n', ini);
+							if (fin == std::string::npos) fin = resumen.size();
+							__android_log_print(ANDROID_LOG_INFO, "STV", "STVGPUPROF %s", resumen.substr(ini, fin - ini).c_str());
+							ini = fin + 1;
+						}
+						__android_log_print(ANDROID_LOG_INFO, "STV", "STVGPUPROF FIN");
+					}
+				}
+#endif
 			} else {
 				frameData.profile.profileSummary = "(error getting GPU profile - not ready?)";
 			}
 		} else {
 			std::stringstream str;
-			char line[256];
+			char line[1024];
 			renderCPUTimeMs_.Update((frameData.profile.cpuEndTime - frameData.profile.cpuStartTime) * 1000.0);
 			renderCPUTimeMs_.Format(line, sizeof(line));
 			str << line;
@@ -1236,6 +1303,40 @@ VKRGraphicsPipeline *VulkanRenderManager::CreateGraphicsPipeline(VKRGraphicsPipe
 	return pipeline;
 }
 
+bool VulkanRenderManager::StvVolverAlPaso(VKRFramebuffer *anterior, VKRFramebuffer *actual) {
+	if (!curRenderStep_ || curRenderStep_->stepType != VKRStepType::RENDER || curRenderStep_->render.framebuffer != actual || !anterior)
+		return false;
+	if (!curRenderStep_->commands.empty() || curRenderStep_->render.numDraws != 0)
+		return false;
+	if (curRenderStep_->render.colorLoad == VKRRenderPassLoadAction::CLEAR || curRenderStep_->render.depthLoad == VKRRenderPassLoadAction::CLEAR ||
+		curRenderStep_->render.stencilLoad == VKRRenderPassLoadAction::CLEAR)
+		return false;
+	if (steps_.size() < 2 || steps_.back() != curRenderStep_)
+		return false;
+	VKRStep *prev = steps_[steps_.size() - 2];
+	if (prev->stepType != VKRStepType::RENDER || prev->render.framebuffer != anterior)
+		return false;
+	// Fuera el paso vacio (como "More redundant bind elimination").
+	delete steps_.back();
+	steps_.pop_back();
+	curRenderStep_ = prev;
+	// Lo que EndCurRenderStep guardo del paso anterior se recupera: las banderas acumuladas (si no, un paso que ya uso
+	// depth podria terminar como pase sin depth) y el area (se vuelve a unir con lo que se dibuje).
+	curPipelineFlags_ = prev->render.pipelineFlags;
+	const VkRect2D &ra = prev->render.renderArea;
+	curRenderArea_.Reset();
+	curRenderArea_.SetRect(ra.offset.x, ra.offset.y, (int)ra.extent.width, (int)ra.extent.height);
+	curStepHasViewport_ = false;
+	curStepHasScissor_ = false;
+	for (const auto &c : prev->commands) {
+		if (c.cmd == VKRRenderCommand::VIEWPORT) curStepHasViewport_ = true;
+		else if (c.cmd == VKRRenderCommand::SCISSOR) curStepHasScissor_ = true;
+	}
+	curWidth_ = anterior->width;
+	curHeight_ = anterior->height;
+	return true;
+}
+
 void VulkanRenderManager::EndCurRenderStep() {
 	if (!curRenderStep_)
 		return;
@@ -1304,6 +1405,17 @@ void VulkanRenderManager::EndCurRenderStep() {
 	// We don't do this optimization for very small targets, probably not worth it.
 	if (!curRenderArea_.Empty() && (curWidth_ > 32 && curHeight_ > 32)) {
 		curRenderStep_->render.renderArea = curRenderArea_.ToVkRect2D();
+		if (StvModoArea() >= 2) {
+			// STV (area): un area que no cae en multiplos del tile le cuesta al driver
+			// (medido: 1297x409 tardaba MAS que 1440x816). Alinear hacia afuera a
+			// 32 px, sin pasarse del framebuffer.
+			VkRect2D &ra = curRenderStep_->render.renderArea;
+			const int G = 32;
+			int x1 = (ra.offset.x / G) * G, y1 = (ra.offset.y / G) * G;
+			int x2 = ((ra.offset.x + (int)ra.extent.width + G - 1) / G) * G, y2 = ((ra.offset.y + (int)ra.extent.height + G - 1) / G) * G;
+			x2 = std::min(x2, curWidth_); y2 = std::min(y2, curHeight_);
+			ra.offset = { x1, y1 }; ra.extent = { (uint32_t)(x2 - x1), (uint32_t)(y2 - y1) };
+		}
 	} else {
 		curRenderStep_->render.renderArea.offset = {};
 		curRenderStep_->render.renderArea.extent = { (uint32_t)curWidth_, (uint32_t)curHeight_ };
@@ -1317,6 +1429,8 @@ void VulkanRenderManager::EndCurRenderStep() {
 
 void VulkanRenderManager::BindFramebufferAsRenderTarget(VKRFramebuffer *fb, VKRRenderPassLoadAction colorLoad, VKRRenderPassLoadAction depthLoad, VKRRenderPassLoadAction stencilLoad, uint32_t clearColor, float clearDepth, uint8_t clearStencil, const char *tag, VKRSwapchain *swapchain) {
 	_dbg_assert_(insideFrame_);
+	if (fb && colorLoad != VKRRenderPassLoadAction::KEEP)
+		fb->StvMarcarTodo();  // STV_AUTOTEX_ALTERNA_v1: CLEAR o DONT_CARE cambian todo el color
 
 	if (!fb) {
 		// Backbuffer render passes have some requirements.
@@ -1435,6 +1549,10 @@ void VulkanRenderManager::BindFramebufferAsRenderTarget(VKRFramebuffer *fb, VKRR
 	step->render.clearStencil = clearStencil;
 	step->render.numDraws = 0;
 	step->render.numReads = 0;
+	step->render.stvDepthBits = 0;
+	step->render.stvOpacoFull = false;
+	step->render.stvOpacoAplicar = 0;
+	step->render.stvPrimero[0] = 0;
 	step->render.finalColorLayout = !fb ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
 	step->render.finalDepthStencilLayout = !fb ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
 	// pipelineFlags, renderArea and renderPassType get filled in when we finalize the step. Do not read from them before that.
@@ -1451,6 +1569,11 @@ void VulkanRenderManager::BindFramebufferAsRenderTarget(VKRFramebuffer *fb, VKRR
 	curRenderStep_ = step;
 	curStepHasViewport_ = false;
 	curStepHasScissor_ = false;
+	// STV (area): un pase nuevo NO hereda el scissor del anterior (los pases de
+	// depal/blit del gestor de framebuffers dibujan sin fijar scissor y tomaban
+	// uno rancio de otro framebuffer: costura visible en f27). Ni la caja pendiente.
+	stvBboxPend_ = false;
+	curScissor_ = { { 0, 0 }, { 0, 0 } };
 	if (fb) {
 		curWidthRaw_ = fb->width;
 		curHeightRaw_ = fb->height;
@@ -1529,7 +1652,7 @@ bool VulkanRenderManager::CopyFramebufferToMemory(VKRFramebuffer *src, VkImageAs
 		// Copies from stencil are always S8.
 		srcFormat = Draw::DataFormat::S8;
 	} else if (aspectBits & VK_IMAGE_ASPECT_DEPTH_BIT) {
-		switch (src->depth.format) {
+		switch (src->Z().format) {
 		case VK_FORMAT_D24_UNORM_S8_UINT: srcFormat = Draw::DataFormat::D24_S8; break;
 		case VK_FORMAT_D32_SFLOAT_S8_UINT: srcFormat = Draw::DataFormat::D32F; break;
 		case VK_FORMAT_D16_UNORM_S8_UINT: srcFormat = Draw::DataFormat::D16; break;
@@ -1652,6 +1775,8 @@ void VulkanRenderManager::Clear(uint32_t clearColor, float clearZ, int clearSten
 	_dbg_assert_(curRenderStep_ && curRenderStep_->stepType == VKRStepType::RENDER);
 	if (!clearMask)
 		return;
+	if ((clearMask & VK_IMAGE_ASPECT_COLOR_BIT) && curRenderStep_->render.framebuffer)
+		curRenderStep_->render.framebuffer->StvMarcarTodo();  // STV_AUTOTEX_ALTERNA_v1
 
 	// If this is the first drawing command or clears everything, merge it into the pass.
 	int allAspects = VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -1722,6 +1847,7 @@ bool VulkanRenderManager::MergeDepthStencilClear(int clearMask, float clearZ, in
 }
 
 void VulkanRenderManager::CopyFramebuffer(VKRFramebuffer *src, VkRect2D srcRect, VKRFramebuffer *dst, VkOffset2D dstPos, VkImageAspectFlags aspectMask, const char *tag) {
+	if (dst && (aspectMask & VK_IMAGE_ASPECT_COLOR_BIT)) dst->StvMarcarTodo();  // STV_AUTOTEX_ALTERNA_v1
 #ifdef _DEBUG
 	SanityCheckPassesOnAdd(dst, nullptr);
 #endif
@@ -1813,6 +1939,7 @@ void VulkanRenderManager::CopyFramebuffer(VKRFramebuffer *src, VkRect2D srcRect,
 }
 
 void VulkanRenderManager::BlitFramebuffer(VKRFramebuffer *src, VkRect2D srcRect, VKRFramebuffer *dst, VkRect2D dstRect, VkImageAspectFlags aspectMask, VkFilter filter, const char *tag) {
+	if (dst && (aspectMask & VK_IMAGE_ASPECT_COLOR_BIT)) dst->StvMarcarTodo();  // STV_AUTOTEX_ALTERNA_v1
 #ifdef _DEBUG
 	SanityCheckPassesOnAdd(dst, nullptr);
 #endif
@@ -1845,10 +1972,10 @@ void VulkanRenderManager::BlitFramebuffer(VKRFramebuffer *src, VkRect2D srcRect,
 	// Sanity check. Added an assert to try to gather more info.
 	// Got this assert in NPJH50443 FINAL FANTASY TYPE-0, but pretty rare. Moving back to debug assert.
 	if (aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
-		_dbg_assert_msg_(src->depth.image != VK_NULL_HANDLE, "%s", src->Tag());
-		_dbg_assert_msg_(dst->depth.image != VK_NULL_HANDLE, "%s", dst->Tag());
+		_dbg_assert_msg_(src->Z().image != VK_NULL_HANDLE, "%s", src->Tag());
+		_dbg_assert_msg_(dst->Z().image != VK_NULL_HANDLE, "%s", dst->Tag());
 
-		if (!src->depth.image || !dst->depth.image) {
+		if (!src->Z().image || !dst->Z().image) {
 			// Something has gone wrong, but let's try to stumble along.
 			return;
 		}
@@ -1878,6 +2005,17 @@ VkImageView VulkanRenderManager::BindFramebufferAsTexture(VKRFramebuffer *fb, in
 
 	// We don't support texturing from stencil, neither do we support texturing from depth|stencil together (nonsensical).
 	_dbg_assert_(aspectBit == VK_IMAGE_ASPECT_COLOR_BIT || aspectBit == VK_IMAGE_ASPECT_DEPTH_BIT);
+
+	// STV_ZCOMPARTIDO_v1: testigo del unico caso que compartir el depth no cubre: samplear como textura un depth que
+	// es a la vez el adjunto del pase en curso (otro framebuffer con la misma imagen). No deberia pasar en los juegos
+	// donde se activa; si pasa, se ve en el log.
+	if (aspectBit == VK_IMAGE_ASPECT_DEPTH_BIT && curRenderStep_ && curRenderStep_->render.framebuffer && curRenderStep_->render.framebuffer->StvZCompartidoCon(fb)) {
+		static int avisos = 0;
+#if defined(__ANDROID__)
+		if (avisos++ < 5)
+			__android_log_print(ANDROID_LOG_ERROR, "STV", "STVZCOMP: AVISO se lee como textura el depth compartido de %s durante un pase de %s", fb->Tag(), curRenderStep_->render.framebuffer->Tag());
+#endif
+	}
 
 	// Mark the dependency, check for required transitions, and return the image.
 	if (samples && fb->msaaColor.image != VK_NULL_HANDLE) {
@@ -1917,9 +2055,9 @@ VkImageView VulkanRenderManager::BindFramebufferAsTexture(VKRFramebuffer *fb, in
 	curRenderStep_->preTransitions.insert(rq);  // Note that insert avoids inserting duplicates.
 
 	if (layer == -1) {
-		return aspectBit == VK_IMAGE_ASPECT_COLOR_BIT ? fb->color.texAllLayersView : fb->depth.texAllLayersView;
+		return aspectBit == VK_IMAGE_ASPECT_COLOR_BIT ? fb->color.texAllLayersView : fb->Z().texAllLayersView;
 	} else {
-		return aspectBit == VK_IMAGE_ASPECT_COLOR_BIT ? fb->color.texLayerViews[layer] : fb->depth.texLayerViews[layer];
+		return aspectBit == VK_IMAGE_ASPECT_COLOR_BIT ? fb->color.texLayerViews[layer] : fb->Z().texLayerViews[layer];
 	}
 }
 
@@ -2132,6 +2270,11 @@ void VulkanRenderManager::FlushSync() {
 		{
 			// Waits for the render thread to run everything queued so far, and the GPU to finish it.
 			PROFILE_THIS_SCOPE("wait_sync");
+			// STV_MEDIDOR_ESPERAS_v1: LA PARADA DURA. Un readback bloqueante
+			// vacia el pipeline entero: el hilo que llama (EmuThread O worker,
+			// el rol lo separa) se queda quieto hasta que la Mali termino TODO
+			// lo encolado. Si el cuadro no solapa, es el primer sospechoso.
+			stvmed::Cronometro c(stvmed::R_FLUSHSYNC);
 			std::unique_lock<std::mutex> lock(syncMutex_);
 			// Wait for the flush to be hit, since we're syncing.
 			while (!frameData.syncDone) {

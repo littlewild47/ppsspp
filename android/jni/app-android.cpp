@@ -588,7 +588,7 @@ std::vector<std::string> Android_GetNativeCrashHistory(int maxEntries) {
 	return GetJavaStringList(env, jlist);
 }
 
-extern "C" void Java_org_ppsspp_ppsspp_PpssppActivity_registerCallbacks(JNIEnv *env, jobject obj) {
+extern "C" __attribute__((visibility("default"))) void Java_org_ppsspp_ppsspp_PpssppActivity_registerCallbacks(JNIEnv *env, jobject obj) {
 	jobject newActivity = env->NewGlobalRef(obj);
 	jobject oldActivity;
 	{
@@ -608,7 +608,7 @@ extern "C" void Java_org_ppsspp_ppsspp_PpssppActivity_registerCallbacks(JNIEnv *
 	}
 }
 
-extern "C" void Java_org_ppsspp_ppsspp_PpssppActivity_unregisterCallbacks(JNIEnv *env, jobject obj) {
+extern "C" __attribute__((visibility("default"))) void Java_org_ppsspp_ppsspp_PpssppActivity_unregisterCallbacks(JNIEnv *env, jobject obj) {
 	Android_StorageSetActivity(nullptr);
 	jobject oldActivity;
 	{
@@ -622,11 +622,11 @@ extern "C" void Java_org_ppsspp_ppsspp_PpssppActivity_unregisterCallbacks(JNIEnv
 }
 
 // Allow the app to intercept the back button.
-extern "C" jboolean Java_org_ppsspp_ppsspp_NativeApp_isAtTopLevel(JNIEnv *env, jclass) {
+extern "C" __attribute__((visibility("default"))) jboolean Java_org_ppsspp_ppsspp_NativeApp_isAtTopLevel(JNIEnv *env, jclass) {
 	return NativeIsAtTopLevel();
 }
 
-extern "C" void Java_org_ppsspp_ppsspp_NativeApp_audioConfig
+extern "C" __attribute__((visibility("default"))) void Java_org_ppsspp_ppsspp_NativeApp_audioConfig
 	(JNIEnv *env, jclass, jint optimalFPB, jint optimalSR) {
 	optimalFramesPerBuffer = optimalFPB;
 	optimalSampleRate = optimalSR;
@@ -658,7 +658,7 @@ static std::string QueryConfig(std::string_view query) {
 	}
 }
 
-extern "C" jstring Java_org_ppsspp_ppsspp_NativeApp_queryConfig
+extern "C" __attribute__((visibility("default"))) jstring Java_org_ppsspp_ppsspp_NativeApp_queryConfig
 	(JNIEnv *env, jclass, jstring jquery) {
 	std::string query = GetJavaString(env, jquery);
 	std::string result = QueryConfig(query);
@@ -684,7 +684,7 @@ static bool HaveUsersConfig() {
 // For ContentUri.manageUriGrants. Anything that stores the URI of a picked file or folder should be listed
 // here, or the grant for it may eventually be released. A grant is kept if it's one of these, or a folder
 // one of these is in. Returns null if we don't have the user's config, since then we don't know what's in use.
-extern "C" jobjectArray Java_org_ppsspp_ppsspp_NativeApp_getReferencedUris(JNIEnv *env, jclass) {
+extern "C" __attribute__((visibility("default"))) jobjectArray Java_org_ppsspp_ppsspp_NativeApp_getReferencedUris(JNIEnv *env, jclass) {
 	if (!HaveUsersConfig()) {
 		return nullptr;
 	}
@@ -713,7 +713,7 @@ extern "C" jobjectArray Java_org_ppsspp_ppsspp_NativeApp_getReferencedUris(JNIEn
 
 // Only called from PpssppActivity.Initialize, before the render thread runs, so g_Config is ours to change.
 // Returns false if they couldn't be saved, so the Java side keeps them for next time.
-extern "C" jboolean Java_org_ppsspp_ppsspp_NativeApp_addShortcutUris(JNIEnv *env, jclass, jobjectArray juris) {
+extern "C" __attribute__((visibility("default"))) jboolean Java_org_ppsspp_ppsspp_NativeApp_addShortcutUris(JNIEnv *env, jclass, jobjectArray juris) {
 	if (!HaveUsersConfig()) {
 		return false;
 	}
@@ -740,7 +740,7 @@ extern "C" jboolean Java_org_ppsspp_ppsspp_NativeApp_addShortcutUris(JNIEnv *env
 
 static bool bFirstResume = false;
 
-extern "C" void Java_org_ppsspp_ppsspp_NativeApp_init
+extern "C" __attribute__((visibility("default"))) void Java_org_ppsspp_ppsspp_NativeApp_init
 (JNIEnv * env, jclass, jstring jmodel, jint jdeviceType, jstring jlangRegion, jstring japkpath,
 	jstring jdataDir, jstring jexternalStorageDir, jstring jexternalFilesDir, jstring jNativeLibDir,
 	jstring jadditionalStorageDirs, jstring jcacheDir, jstring jshortcutParam, jstring jInstallerName,
@@ -907,12 +907,12 @@ retry:
 	}
 }
 
-extern "C" void Java_org_ppsspp_ppsspp_NativeApp_setAchievementsHostOverride(JNIEnv *env, jclass, jstring jhost) {
+extern "C" __attribute__((visibility("default"))) void Java_org_ppsspp_ppsspp_NativeApp_setAchievementsHostOverride(JNIEnv *env, jclass, jstring jhost) {
 	std::string host = GetJavaString(env, jhost);
 	NativeSetAchievementsHostOverride(host);
 }
 
-extern "C" void Java_org_ppsspp_ppsspp_NativeApp_clearAchievementsHostOverride(JNIEnv *, jclass) {
+extern "C" __attribute__((visibility("default"))) void Java_org_ppsspp_ppsspp_NativeApp_clearAchievementsHostOverride(JNIEnv *, jclass) {
 	NativeClearAchievementsHostOverride();
 }
 
@@ -921,7 +921,7 @@ AudioBackend *System_CreateAudioBackend() {
 	return nullptr;
 }
 
-extern "C" void Java_org_ppsspp_ppsspp_NativeApp_audioInit(JNIEnv *, jclass) {
+extern "C" __attribute__((visibility("default"))) void Java_org_ppsspp_ppsspp_NativeApp_audioInit(JNIEnv *, jclass) {
 	sampleRate = optimalSampleRate;
 	if (optimalSampleRate == 0) {
 		sampleRate = 44100;
@@ -948,7 +948,7 @@ extern "C" void Java_org_ppsspp_ppsspp_NativeApp_audioInit(JNIEnv *, jclass) {
 	}
 }
 
-extern "C" void Java_org_ppsspp_ppsspp_NativeApp_audioShutdown(JNIEnv *, jclass) {
+extern "C" __attribute__((visibility("default"))) void Java_org_ppsspp_ppsspp_NativeApp_audioShutdown(JNIEnv *, jclass) {
 	if (g_audioState) {
 		// It refuses while a stream is open, and the stream's callback still needs the state then.
 		if (AndroidAudio_Shutdown(g_audioState)) {
@@ -959,15 +959,15 @@ extern "C" void Java_org_ppsspp_ppsspp_NativeApp_audioShutdown(JNIEnv *, jclass)
 	}
 }
 
-extern "C" void Java_org_ppsspp_ppsspp_NativeApp_audioRecording_1SetSampleRate(JNIEnv *, jclass, jint sampleRate) {
+extern "C" __attribute__((visibility("default"))) void Java_org_ppsspp_ppsspp_NativeApp_audioRecording_1SetSampleRate(JNIEnv *, jclass, jint sampleRate) {
 	AndroidAudio_Recording_SetSampleRate(g_audioState, sampleRate);
 }
 
-extern "C" void Java_org_ppsspp_ppsspp_NativeApp_audioRecording_1Start(JNIEnv *, jclass) {
+extern "C" __attribute__((visibility("default"))) void Java_org_ppsspp_ppsspp_NativeApp_audioRecording_1Start(JNIEnv *, jclass) {
 	AndroidAudio_Recording_Start(g_audioState);
 }
 
-extern "C" void Java_org_ppsspp_ppsspp_NativeApp_audioRecording_1Stop(JNIEnv *, jclass) {
+extern "C" __attribute__((visibility("default"))) void Java_org_ppsspp_ppsspp_NativeApp_audioRecording_1Stop(JNIEnv *, jclass) {
 	AndroidAudio_Recording_Stop(g_audioState);
 }
 
@@ -975,7 +975,7 @@ bool System_AudioRecordingIsAvailable() {
 	return true;
 }
 
-extern "C" void Java_org_ppsspp_ppsspp_NativeApp_resume(JNIEnv *, jclass) {
+extern "C" __attribute__((visibility("default"))) void Java_org_ppsspp_ppsspp_NativeApp_resume(JNIEnv *, jclass) {
 	INFO_LOG(Log::System, "NativeApp.resume() - begin");
 	AndroidAudio_Resume(g_audioState);
 
@@ -985,13 +985,38 @@ extern "C" void Java_org_ppsspp_ppsspp_NativeApp_resume(JNIEnv *, jclass) {
 	INFO_LOG(Log::System, "NativeApp.resume() - end");
 }
 
-extern "C" void Java_org_ppsspp_ppsspp_NativeApp_pause(JNIEnv *, jclass) {
+extern "C" __attribute__((visibility("default"))) void Java_org_ppsspp_ppsspp_NativeApp_pause(JNIEnv *, jclass) {
 	INFO_LOG(Log::System, "NativeApp.pause() - begin");
 	AndroidAudio_Pause(g_audioState);
+	// STV: guardar la config AQUI, al perder el foco.
+	//
+	// Por que: la config solo se escribia al salir de la pantalla de ajustes
+	// (GameSettingsScreen::onFinish) o en un apagado limpio (NativeShutdown).
+	// En esta consola el usuario sale del juego con HOME, que lleva al
+	// launcher y deja a PPSSPP en segundo plano; con 972 MB de RAM el
+	// lowmemorykiller lo mata poco despues (medido: mata el launcher, el
+	// teclado y servicios del sistema durante una sola corrida de banco), y
+	// ese camino NO pasa por ningun guardado. Resultado: el usuario tilda una
+	// opcion, la ve tildada -- la UI refleja fielmente la variable en memoria,
+	// no hay bug de pintado -- y al volver esta apagada, sin ningun aviso.
+	//
+	// Fue exactamente lo que paso con "Hilo del GE en otro nucleo (STV)": el
+	// usuario lo recordaba tildado y el ini no tenia la clave. Ese ajuste vale
+	// +10 % de velocidad y -61 % de cortes de audio, y se estaba perdiendo en
+	// silencio.
+	//
+	// Agrava el efecto que Config::LoadGameConfig lee con
+	// applyDefaultIfMissing=false: una clave ausente NO restaura el defecto,
+	// deja el valor que hubiera en memoria. Asi que el true perdido puede
+	// sobrevivir en RAM y hacer que la UI muestre tildado algo que no esta en
+	// ningun ini.
+	if (g_Config.bSaveSettings) {
+		g_Config.Save("NativeApp.pause");
+	}
 	INFO_LOG(Log::System, "NativeApp.pause() - end");
 }
 
-extern "C" void Java_org_ppsspp_ppsspp_NativeApp_shutdown(JNIEnv *, jclass) {
+extern "C" __attribute__((visibility("default"))) void Java_org_ppsspp_ppsspp_NativeApp_shutdown(JNIEnv *, jclass) {
 	INFO_LOG(Log::System, "NativeApp.shutdown() -- begin");
 
 	// Nothing to join here: the render loop thread owns both itself and the emu thread, and
@@ -1072,13 +1097,13 @@ static void ApplyPendingResize() {
 	}
 }
 
-extern "C" void JNICALL Java_org_ppsspp_ppsspp_NativeApp_setDeviceName(JNIEnv *env, jclass, jstring jname) {
+extern "C" __attribute__((visibility("default"))) void JNICALL Java_org_ppsspp_ppsspp_NativeApp_setDeviceName(JNIEnv *env, jclass, jstring jname) {
 	std::string name = jname ? GetJavaString(env, jname) : "";
 	std::lock_guard<std::mutex> guard(g_deviceNameLock);
 	g_deviceName = name;
 }
 
-extern "C" void JNICALL Java_org_ppsspp_ppsspp_NativeApp_setDisplayList(JNIEnv *env, jclass, jstring jlist) {
+extern "C" __attribute__((visibility("default"))) void JNICALL Java_org_ppsspp_ppsspp_NativeApp_setDisplayList(JNIEnv *env, jclass, jstring jlist) {
 	std::vector<std::string> list;
 	SplitString(jlist ? GetJavaString(env, jlist) : "", '\n', list);
 	list.erase(std::remove(list.begin(), list.end(), std::string()), list.end());
@@ -1090,7 +1115,7 @@ extern "C" void JNICALL Java_org_ppsspp_ppsspp_NativeApp_setDisplayList(JNIEnv *
 static std::mutex g_outputWindowsLock;
 static std::map<int, ANativeWindow *> g_outputWindows;
 
-extern "C" jint JNICALL Java_org_ppsspp_ppsspp_NativeApp_addOutput(JNIEnv *env, jclass, jobject surface, jint width, jint height) {
+extern "C" __attribute__((visibility("default"))) jint JNICALL Java_org_ppsspp_ppsspp_NativeApp_addOutput(JNIEnv *env, jclass, jobject surface, jint width, jint height) {
 	ANativeWindow *wnd = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;
 	if (!wnd) {
 		ERROR_LOG(Log::G3D, "addOutput: no window for the surface");
@@ -1109,13 +1134,13 @@ extern "C" jint JNICALL Java_org_ppsspp_ppsspp_NativeApp_addOutput(JNIEnv *env, 
 	return id;
 }
 
-extern "C" void JNICALL Java_org_ppsspp_ppsspp_NativeApp_resizeOutput(JNIEnv *, jclass, jint id, jint width, jint height) {
+extern "C" __attribute__((visibility("default"))) void JNICALL Java_org_ppsspp_ppsspp_NativeApp_resizeOutput(JNIEnv *, jclass, jint id, jint width, jint height) {
 	INFO_LOG(Log::G3D, "resizeOutput: output %d, %dx%d", id, width, height);
 	Native_ResizeOutput(id, width, height);
 }
 
 // Returns once the render thread is done with the surface, as surfaceDestroyed requires.
-extern "C" void JNICALL Java_org_ppsspp_ppsspp_NativeApp_removeOutput(JNIEnv *, jclass, jint id) {
+extern "C" __attribute__((visibility("default"))) void JNICALL Java_org_ppsspp_ppsspp_NativeApp_removeOutput(JNIEnv *, jclass, jint id) {
 	INFO_LOG(Log::G3D, "removeOutput: output %d", id);
 	Native_RemoveOutputAndWait(id);
 	ANativeWindow *wnd = nullptr;
@@ -1132,7 +1157,7 @@ extern "C" void JNICALL Java_org_ppsspp_ppsspp_NativeApp_removeOutput(JNIEnv *, 
 	}
 }
 
-extern "C" void JNICALL Java_org_ppsspp_ppsspp_NativeApp_backbufferResize(JNIEnv *, jclass, jint pixel_xres, jint pixel_yres, jint rotation) {
+extern "C" __attribute__((visibility("default"))) void JNICALL Java_org_ppsspp_ppsspp_NativeApp_backbufferResize(JNIEnv *, jclass, jint pixel_xres, jint pixel_yres, jint rotation) {
 	INFO_LOG(Log::System, "NativeApp.backbufferResize(%d x %d, rotation %d)", pixel_xres, pixel_yres, rotation);
 
 	// The display's Surface.ROTATION_*. A 180 degree flip changes this but not the size, and the swapchain
@@ -1306,7 +1331,7 @@ bool System_MakeRequest(SystemRequestType type, int requestId, const std::string
 	}
 }
 
-extern "C" void JNICALL Java_org_ppsspp_ppsspp_NativeApp_sendRequestResult(JNIEnv *env, jclass, jint jrequestID, jboolean result, jstring jvalue, jint jintValue) {
+extern "C" __attribute__((visibility("default"))) void JNICALL Java_org_ppsspp_ppsspp_NativeApp_sendRequestResult(JNIEnv *env, jclass, jint jrequestID, jboolean result, jstring jvalue, jint jintValue) {
 	std::string value = jvalue ? GetJavaString(env, jvalue) : "(no value)";
 	// Don't log the value, it can be a password.
 	INFO_LOG(Log::System, "Received result of request %d from Java: %d: %d (%d chars)", jrequestID, (int)result, jintValue, (int)value.size());
@@ -1338,7 +1363,7 @@ PermissionStatus System_GetPermissionStatus(SystemPermission permission) {
 	}
 }
 
-extern "C" void JNICALL Java_org_ppsspp_ppsspp_NativeApp_touch
+extern "C" __attribute__((visibility("default"))) void JNICALL Java_org_ppsspp_ppsspp_NativeApp_touch
 	(JNIEnv *, jclass, float x, float y, int code, int pointerId) {
 	if (!renderer_inited)
 		return;
@@ -1350,7 +1375,7 @@ extern "C" void JNICALL Java_org_ppsspp_ppsspp_NativeApp_touch
 	NativeTouch(touch);
 }
 
-extern "C" jboolean Java_org_ppsspp_ppsspp_NativeApp_keyDown(JNIEnv *, jclass, jint deviceId, jint key, jboolean isRepeat) {
+extern "C" __attribute__((visibility("default"))) jboolean Java_org_ppsspp_ppsspp_NativeApp_keyDown(JNIEnv *, jclass, jint deviceId, jint key, jboolean isRepeat) {
 	if (!renderer_inited) {
 		return false; // could probably return true here too..
 	}
@@ -1369,7 +1394,7 @@ extern "C" jboolean Java_org_ppsspp_ppsspp_NativeApp_keyDown(JNIEnv *, jclass, j
 	return NativeKey(keyInput);
 }
 
-extern "C" jboolean Java_org_ppsspp_ppsspp_NativeApp_keyUp(JNIEnv *, jclass, jint deviceId, jint key) {
+extern "C" __attribute__((visibility("default"))) jboolean Java_org_ppsspp_ppsspp_NativeApp_keyUp(JNIEnv *, jclass, jint deviceId, jint key) {
 	if (!renderer_inited) {
 		return false; // could probably return true here too..
 	}
@@ -1385,7 +1410,7 @@ extern "C" jboolean Java_org_ppsspp_ppsspp_NativeApp_keyUp(JNIEnv *, jclass, jin
 	return NativeKey(keyInput);
 }
 
-extern "C" jboolean Java_org_ppsspp_ppsspp_NativeApp_keyChar(JNIEnv *, jclass, jint deviceId, jint unicodeChar) {
+extern "C" __attribute__((visibility("default"))) jboolean Java_org_ppsspp_ppsspp_NativeApp_keyChar(JNIEnv *, jclass, jint deviceId, jint unicodeChar) {
 	if (!renderer_inited) {
 		return false; // could probably return true here too..
 	}
@@ -1397,7 +1422,7 @@ extern "C" jboolean Java_org_ppsspp_ppsspp_NativeApp_keyChar(JNIEnv *, jclass, j
 	return NativeKey(keyInput);
 }
 
-extern "C" void Java_org_ppsspp_ppsspp_NativeApp_joystickAxis(
+extern "C" __attribute__((visibility("default"))) void Java_org_ppsspp_ppsspp_NativeApp_joystickAxis(
 		JNIEnv *env, jclass, jint deviceId, jintArray axisIds, jfloatArray values, jint count) {
 	if (!renderer_inited)
 		return;
@@ -1422,7 +1447,7 @@ extern "C" void Java_org_ppsspp_ppsspp_NativeApp_joystickAxis(
 	}
 }
 
-extern "C" void Java_org_ppsspp_ppsspp_NativeApp_mouse(
+extern "C" __attribute__((visibility("default"))) void Java_org_ppsspp_ppsspp_NativeApp_mouse(
 	JNIEnv *env, jclass, jfloat x, jfloat y, int button, int action) {
 	if (!renderer_inited)
 		return;
@@ -1489,7 +1514,7 @@ extern "C" void Java_org_ppsspp_ppsspp_NativeApp_mouse(
 	}
 }
 
-extern "C" jboolean Java_org_ppsspp_ppsspp_NativeApp_mouseWheelEvent(
+extern "C" __attribute__((visibility("default"))) jboolean Java_org_ppsspp_ppsspp_NativeApp_mouseWheelEvent(
 	JNIEnv *env, jclass, jfloat x, jfloat y) {
 	if (!renderer_inited)
 		return false;
@@ -1519,26 +1544,26 @@ extern "C" jboolean Java_org_ppsspp_ppsspp_NativeApp_mouseWheelEvent(
 	return true;
 }
 
-extern "C" void Java_org_ppsspp_ppsspp_NativeApp_mouseDelta(
+extern "C" __attribute__((visibility("default"))) void Java_org_ppsspp_ppsspp_NativeApp_mouseDelta(
 	JNIEnv * env, jclass, jfloat x, jfloat y) {
 	if (!renderer_inited)
 		return;
 	NativeMouseDelta(x, y);
 }
 
-extern "C" void JNICALL Java_org_ppsspp_ppsspp_NativeApp_accelerometer(JNIEnv *, jclass, float x, float y, float z) {
+extern "C" __attribute__((visibility("default"))) void JNICALL Java_org_ppsspp_ppsspp_NativeApp_accelerometer(JNIEnv *, jclass, float x, float y, float z) {
 	if (!renderer_inited)
 		return;
 	NativeAccelerometer(x, y, z);
 }
 
-extern "C" void JNICALL Java_org_ppsspp_ppsspp_NativeApp_gyroscope(JNIEnv *, jclass, float x, float y, float z, jlong timestampNs) {
+extern "C" __attribute__((visibility("default"))) void JNICALL Java_org_ppsspp_ppsspp_NativeApp_gyroscope(JNIEnv *, jclass, float x, float y, float z, jlong timestampNs) {
 	if (!renderer_inited)
 		return;
 	NativeGyroscope(x, y, z, (double)timestampNs * 1e-9);
 }
 
-extern "C" void JNICALL Java_org_ppsspp_ppsspp_NativeApp_sendMessageFromJava(JNIEnv *env, jclass, jstring jmessage, jstring jparam) {
+extern "C" __attribute__((visibility("default"))) void JNICALL Java_org_ppsspp_ppsspp_NativeApp_sendMessageFromJava(JNIEnv *env, jclass, jstring jmessage, jstring jparam) {
 	std::string msg = GetJavaString(env, jmessage);
 	std::string prm = GetJavaString(env, jparam);
 
@@ -1703,7 +1728,7 @@ void getDesiredBackbufferSize(int &sz_x, int &sz_y) {
 	}
 }
 
-extern "C" void JNICALL Java_org_ppsspp_ppsspp_NativeApp_setDisplayParameters(JNIEnv *, jclass, jint xres, jint yres, jint dpi, jfloat refreshRate) {
+extern "C" __attribute__((visibility("default"))) void JNICALL Java_org_ppsspp_ppsspp_NativeApp_setDisplayParameters(JNIEnv *, jclass, jint xres, jint yres, jint dpi, jfloat refreshRate) {
 	INFO_LOG(Log::G3D, "NativeApp.setDisplayParameters(%d x %d, dpi=%d, refresh=%0.2f)", xres, yres, dpi, refreshRate);
 
 	if (IsVREnabled()) {
@@ -1721,19 +1746,19 @@ extern "C" void JNICALL Java_org_ppsspp_ppsspp_NativeApp_setDisplayParameters(JN
 	g_display.display_hz = refreshRate;
 }
 
-extern "C" void JNICALL Java_org_ppsspp_ppsspp_NativeApp_computeDesiredBackbufferDimensions(JNIEnv *, jclass) {
+extern "C" __attribute__((visibility("default"))) void JNICALL Java_org_ppsspp_ppsspp_NativeApp_computeDesiredBackbufferDimensions(JNIEnv *, jclass) {
 	getDesiredBackbufferSize(desiredBackbufferSizeX, desiredBackbufferSizeY);
 }
 
-extern "C" jint JNICALL Java_org_ppsspp_ppsspp_NativeApp_getDesiredBackbufferWidth(JNIEnv *, jclass) {
+extern "C" __attribute__((visibility("default"))) jint JNICALL Java_org_ppsspp_ppsspp_NativeApp_getDesiredBackbufferWidth(JNIEnv *, jclass) {
 	return desiredBackbufferSizeX;
 }
 
-extern "C" jint JNICALL Java_org_ppsspp_ppsspp_NativeApp_getDesiredBackbufferHeight(JNIEnv *, jclass) {
+extern "C" __attribute__((visibility("default"))) jint JNICALL Java_org_ppsspp_ppsspp_NativeApp_getDesiredBackbufferHeight(JNIEnv *, jclass) {
 	return desiredBackbufferSizeY;
 }
 
-extern "C" jint JNICALL Java_org_ppsspp_ppsspp_NativeApp_getDisplayFramerateMode(JNIEnv *, jclass) {
+extern "C" __attribute__((visibility("default"))) jint JNICALL Java_org_ppsspp_ppsspp_NativeApp_getDisplayFramerateMode(JNIEnv *, jclass) {
 	return g_Config.iDisplayFramerateMode;
 }
 
@@ -1752,23 +1777,23 @@ std::vector<std::string> System_GetCameraDeviceList() {
 	return GetJavaStringList(env, deviceList);
 }
 
-extern "C" jint Java_org_ppsspp_ppsspp_NativeApp_getSelectedCamera(JNIEnv *, jclass) {
+extern "C" __attribute__((visibility("default"))) jint Java_org_ppsspp_ppsspp_NativeApp_getSelectedCamera(JNIEnv *, jclass) {
 	int cameraId = 0;
 	sscanf(g_Config.sCameraDevice.c_str(), "%d:", &cameraId);
 	return cameraId;
 }
 
-extern "C" void JNICALL Java_org_ppsspp_ppsspp_NativeApp_setGpsDataAndroid(JNIEnv *, jclass,
+extern "C" __attribute__((visibility("default"))) void JNICALL Java_org_ppsspp_ppsspp_NativeApp_setGpsDataAndroid(JNIEnv *, jclass,
        jlong time, jfloat hdop, jfloat latitude, jfloat longitude, jfloat altitude, jfloat speed, jfloat bearing) {
 	GPS::setGpsData(time, hdop, latitude, longitude, altitude, speed, bearing);
 }
 
-extern "C" void JNICALL Java_org_ppsspp_ppsspp_NativeApp_setSatInfoAndroid(JNIEnv *, jclass,
+extern "C" __attribute__((visibility("default"))) void JNICALL Java_org_ppsspp_ppsspp_NativeApp_setSatInfoAndroid(JNIEnv *, jclass,
 	   jshort index, jshort id, jshort elevation, jshort azimuth, jshort snr, jshort good) {
 	GPS::setSatInfo(index, id, elevation, azimuth, snr, good);
 }
 
-extern "C" void JNICALL Java_org_ppsspp_ppsspp_NativeApp_pushCameraImageAndroid(JNIEnv *env, jclass, jbyteArray image) {
+extern "C" __attribute__((visibility("default"))) void JNICALL Java_org_ppsspp_ppsspp_NativeApp_pushCameraImageAndroid(JNIEnv *env, jclass, jbyteArray image) {
 	if (image) {
 		jlong size = env->GetArrayLength(image);
 		jbyte* buffer = env->GetByteArrayElements(image, nullptr);
@@ -1827,7 +1852,7 @@ static void RenderLoopThread(ANativeWindow *wnd, GraphicsContext *graphicsContex
 
 // Runs on both the Vulkan and the OpenGL path.
 // This handles the entire lifecycle of the graphics context's surface, init and exit.
-extern "C" jboolean JNICALL Java_org_ppsspp_ppsspp_PpssppActivity_runRenderLoop(JNIEnv * env, jobject obj, jobject _surf) {
+extern "C" __attribute__((visibility("default"))) jboolean JNICALL Java_org_ppsspp_ppsspp_PpssppActivity_runRenderLoop(JNIEnv * env, jobject obj, jobject _surf) {
 	if (!graphicsContext) {
 		ERROR_LOG(Log::G3D, "runRenderLoop: Tried to enter without a created graphics context.");
 		return false;
@@ -1860,7 +1885,7 @@ extern "C" jboolean JNICALL Java_org_ppsspp_ppsspp_PpssppActivity_runRenderLoop(
 	return true;
 }
 
-extern "C" void JNICALL Java_org_ppsspp_ppsspp_PpssppActivity_requestExitRenderLoop(JNIEnv * env, jobject obj) {
+extern "C" __attribute__((visibility("default"))) void JNICALL Java_org_ppsspp_ppsspp_PpssppActivity_requestExitRenderLoop(JNIEnv * env, jobject obj) {
 	// Like runRenderLoop, this is only called from the UI thread, so the thread object is ours.
 	// Don't go by renderLoopRunning - the thread might have bailed by itself, and still needs joining.
 	if (!g_renderLoopThread.joinable()) {

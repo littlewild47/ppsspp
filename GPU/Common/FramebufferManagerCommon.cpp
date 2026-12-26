@@ -38,8 +38,100 @@
 #include "GPU/Common/PresentationCommon.h"
 #include "GPU/Common/TextureCacheCommon.h"
 #include "GPU/Common/ReinterpretFramebuffer.h"
+#include "Common/StvProp.h"
+#include <cmath>
 #include "GPU/GPUCommon.h"
 #include "GPU/GPUState.h"
+
+// =============================================================================
+// STV_ESCALA_v1 — escalas fraccionales de render (x1.25/x1.5/x1.75 sobre x2,
+// x2.25/x2.5/x2.75 sobre x3).
+//
+// God of War esta limitado por fill de GPU a x2 (960x544). Las escalas
+// intermedias recortan el fill para alcanzar 60 fps sin caer al entero de
+// abajo. Cada escala tiene su ANCLA entera (el entero inmediato superior:
+// 1.xx -> x2, 2.xx -> x3) y SOLO pisa esa config del usuario; con cualquier
+// otro entero se ignora (y se avisa). El selector de la UI setea el par
+// (ancla, escala) junto, asi que elegir "2.5x PSP (STV)" funciona solo.
+// Ver el helper StvEscalarDim y los tipos float en FramebufferManagerCommon.h.
+// =============================================================================
+
+#include <cstdlib>  // getenv
+#include <cstring>
+#if defined(__ANDROID__)
+#include <android/log.h>
+#include <sys/system_properties.h>
+#endif
+
+namespace {
+
+// Marca de version rastreable en el binario:
+//   strings libppsspp_jni.so | grep STV_ESCALA_v1
+constexpr const char *kStvEscalaMarca = "STV_ESCALA_v1";
+
+// "125"/"150"/"175"/"225"/"250"/"275" -> factor; cualquier otro valor o
+// ausencia = 0.0f (OFF, comportamiento upstream exacto). A diferencia de las
+// palancas por niveles (debug.stv.ge, debug.stv.epi) aca NO hay clampeo ni
+// default distinto de OFF: la palanca es un enum cerrado y un typo la deja
+// APAGADA — falla a upstream, nunca a una escala rara. Los seis valores son
+// fracciones diadicas (N/4): exactos en float binario.
+float StvEscalaDeTexto(const char *s) {
+	if (!s || !*s)
+		return 0.0f;
+	if (!strcmp(s, "125"))
+		return 1.25f;
+	if (!strcmp(s, "150"))
+		return 1.5f;
+	if (!strcmp(s, "175"))
+		return 1.75f;
+	if (!strcmp(s, "225"))
+		return 2.25f;
+	if (!strcmp(s, "250"))
+		return 2.5f;
+	if (!strcmp(s, "275"))
+		return 2.75f;
+	if (!strcmp(s, "265"))   // STV: 1:1 REAL con el panel de 720p = 720/272 (1280x720 exactos, sin reescalado final)
+		return 720.0f / 272.0f;
+	return 0.0f;
+}
+
+// El env manda sobre la prop (patron StvGeThread/StvEpilogo): es lo que usa
+// el banco cuando corre el binario fuera de Android.
+float StvResolverEscala() {
+	const char *e = getenv("STV_ESCALA");
+	if (e && *e)
+		return StvEscalaDeTexto(e);
+#if defined(__ANDROID__)
+	char prop[PROP_VALUE_MAX] = { 0 };
+	if (__system_property_get("debug.stv.escala", prop) > 0 && prop[0]) {
+		return StvEscalaDeTexto(prop);
+	}
+#endif
+	// STV_ESCALA_v1 (por juego): sin env ni prop, manda el ini — y como
+	// STVEscala es PER_GAME, la config por juego de PPSSPP resuelve la
+	// escala por titulo sin lanzador especial (GoW=150, resto=0).
+	switch (g_Config.iStvEscala) {
+	case 125: return 1.25f;
+	case 150: return 1.5f;
+	case 175: return 1.75f;
+	case 225: return 2.25f;
+	case 250: return 2.5f;
+	case 265: return 720.0f / 272.0f;
+	case 275: return 2.75f;
+	default: return 0.0f;
+	}
+}
+
+void StvEmitir(const char *linea) {
+#if defined(__ANDROID__)
+	__android_log_print(ANDROID_LOG_INFO, "STV", "%s", linea);
+#else
+	printf("%s\n", linea);
+	fflush(stdout);
+#endif
+}
+
+}  // namespace
 
 static size_t FormatFramebufferName(const VirtualFramebuffer *vfb, char *tag, size_t len) {
 	return snprintf(tag, len, "FB_%08x_%08x_%dx%d_%s", vfb->fb_address, vfb->z_address, vfb->bufferWidth, vfb->bufferHeight, GeBufferFormatToString(vfb->fb_format));
@@ -97,6 +189,48 @@ bool FramebufferManagerCommon::UpdateRenderSize(int msaaLevel) {
 	renderWidth_ = (float)PSP_CoreParameter().renderWidth;
 	renderHeight_ = (float)PSP_CoreParameter().renderHeight;
 	renderScaleFactor_ = (float)PSP_CoreParameter().renderScaleFactor;
+
+	// STV_ESCALA_v1: escala fraccional de render. Se relee en cada
+	// UpdateRenderSize — el mismo punto del flujo con el que PPSSPP aplica
+	// los cambios de resolucion nativos (boot del juego / Resized), asi la
+	// clave PER_GAME del ini rige por titulo y no se arrastra entre juegos
+	// del mismo proceso. La prop/env la pisan (el A/B del banco manda).
+	//
+	// NOTA: PSP_CoreParameter().renderScaleFactor (la config entera del
+	// usuario) NO se toca — el pisado vive solo en renderScaleFactor_ y en los
+	// vfb que se creen a partir de aca.
+	const float stvEscala = StvResolverEscala();
+	if (stvEscala != 0.0f) {
+		const int configEntera = PSP_CoreParameter().renderScaleFactor;
+		// Ancla entera de cada escala: el entero inmediato superior. El enum
+		// es cerrado — los seis valores viven en (1,2) o (2,3) — asi que la
+		// comparacion es exacta: 1.25/1.5/1.75 anclan en x2 y 2.25/2.5/2.75
+		// anclan en x3. Sin ceilf: menos superficie, mismo resultado.
+		const int stvAncla = stvEscala < 2.0f ? 2 : 3;
+		if (configEntera == stvAncla) {
+			// Solo pisa su ancla: el objetivo es recortar fill de GPU
+			// respecto del entero de arriba (960x544 en x2, 1440x816 en x3)
+			// sin caer al entero de abajo. Los seis valores son N/4, exactos
+			// en float binario, asi que == 1.0f y los redondeos quedan
+			// deterministas.
+			renderScaleFactor_ = stvEscala;
+		}
+		// Log de arranque estilo de la casa; con guard para no spamear si
+		// UpdateRenderSize reentra sin cambio (resize de ventana, MSAA, etc).
+		static float stvAvisada = -1.0f;
+		if (stvAvisada != renderScaleFactor_) {
+			stvAvisada = renderScaleFactor_;
+			char b[128];
+			if (configEntera == stvAncla) {
+				snprintf(b, sizeof(b), "STV: escala ACTIVA %g (%dx%d) (%s)",
+					stvEscala, StvEscalarDim(480.0f, stvEscala), StvEscalarDim(272.0f, stvEscala), kStvEscalaMarca);
+			} else {
+				snprintf(b, sizeof(b), "STV: escala IGNORADA (renderScaleFactor=%d, ancla de %g es %d) (%s)",
+					configEntera, stvEscala, stvAncla, kStvEscalaMarca);
+			}
+			StvEmitir(b);
+		}
+	}
 	msaaLevel_ = msaaLevel;
 
 	bloomHack_ = effectiveBloomHack;
@@ -589,11 +723,11 @@ VirtualFramebuffer *FramebufferManagerCommon::DoSetRenderFrameBuffer(Framebuffer
 			vfb->lastFrameNewSize = gpuStats.totals.numFlips;
 		}
 
-		if (!resized && renderScaleFactor_ != 1 && vfb->renderScaleFactor == 1 && !ShouldDownloadFramebufferColor(vfb)) {
+		if (!resized && renderScaleFactor_ != 1.0f && vfb->renderScaleFactor == 1.0f && !ShouldDownloadFramebufferColor(vfb)) {
 			// Might be time to change this framebuffer - have we used depth?
 			if ((vfb->usageFlags & FB_USAGE_COLOR_MIXED_DEPTH) && !PSP_CoreParameter().compat.flags().ForceLowerResolutionForEffectsOn) {
 				ResizeFramebufFBO(vfb, vfb->width, vfb->height, true);
-				_assert_(vfb->renderScaleFactor != 1);
+				_assert_(vfb->renderScaleFactor != 1.0f);
 			}
 		}
 	}
@@ -730,9 +864,19 @@ void FramebufferManagerCommon::SetDepthFrameBuffer(bool isClearingDepth) {
 
 		// Technically, here we should copy away the depth buffer to another framebuffer that uses that z_address, or maybe
 		// even write it back to RAM. However, this is rare. Silent Hill is one example, see #16126.
+		// STV_ZCOMPARTIDO_v1: si compartia la imagen de depth con otro framebuffer, ya no corresponde: se recrea su fbo.
+		bool stvCompartia = false;
+		for (auto v : vfbs_) {
+			if (v != currentRenderVfb_ && v->fbo && currentRenderVfb_->fbo && draw_->StvZCompartido(v->fbo, currentRenderVfb_->fbo))
+				stvCompartia = true;
+		}
 		currentRenderVfb_->z_address = boundDepthBuffer;
 		// Update the stride in case it changed.
 		currentRenderVfb_->z_stride = boundDepthStride;
+		if (stvCompartia) {
+			ERROR_LOG(Log::FrameBuf, "STVZCOMP: %08x cambio de depth buffer: deja de compartir (fbo recreado)", currentRenderVfb_->fb_address);
+			ResizeFramebufFBO(currentRenderVfb_, currentRenderVfb_->width, currentRenderVfb_->height, true);
+		}
 
 		if (currentRenderVfb_->fbo) {
 			char tag[128];
@@ -982,13 +1126,16 @@ void FramebufferManagerCommon::CopyToColorFromOverlappingFramebuffers(VirtualFra
 
 		// TODO: Try to bound the blit using gstate_c.vertBounds like depal does.
 
-		int srcWidth = src->width * src->renderScaleFactor;
-		int srcHeight = src->height * src->renderScaleFactor;
-		int dstWidth = src->width * dst->renderScaleFactor;
-		int dstHeight = src->height * dst->renderScaleFactor;
+		// STV_ESCALA_v1: rects con el redondeo unico (StvEscalarDim), mismo
+		// tratamiento en src y dst — sin drift entre iteraciones del feedback.
+		// Los offsets pueden ser negativos: por eso el helper usa floorf.
+		int srcWidth = StvEscalarDim(src->width, src->renderScaleFactor);
+		int srcHeight = StvEscalarDim(src->height, src->renderScaleFactor);
+		int dstWidth = StvEscalarDim(src->width, dst->renderScaleFactor);
+		int dstHeight = StvEscalarDim(src->height, dst->renderScaleFactor);
 
-		int dstX1 = -source.xOffset * dst->renderScaleFactor;
-		int dstY1 = -source.yOffset * dst->renderScaleFactor;
+		int dstX1 = StvEscalarDim(-source.xOffset, dst->renderScaleFactor);
+		int dstY1 = StvEscalarDim(-source.yOffset, dst->renderScaleFactor);
 		int dstX2 = dstX1 + dstWidth;
 		int dstY2 = dstY1 + dstHeight;
 
@@ -1023,9 +1170,38 @@ void FramebufferManagerCommon::CopyToColorFromOverlappingFramebuffers(VirtualFra
 				tookActions = true;
 				dst->convertedFromSeq = -1;
 				textureCache_->InvalidateDepalPasses(dst);
-				// OK we have the pipeline, now just do the blit.
-				BlitUsingRaster(src->fbo, 0.0f, 0.0f, srcWidth, srcHeight,
-					dst->fbo, dstX1, dstY1, dstX2, dstY2, false, dst->renderScaleFactor, pipeline, pass_name);
+				// STV_REINTERP_PARCIAL_v1 (arco GoS 1:1 STV, 2026-10-02): Ghost of Sparta escribe el mismo bloque
+				// en 8888 (un borrado) y en 565 (las siluetas del mapa de sombras) en cada cuadro, y cada cambio de
+				// formato reinterpretaba el framebuffer ENTERO (~0,3 ms por cuadro en dos pases). Si src y dst son
+				// pareja de alias ya sincronizada y dst no se escribio desde entonces, dst == reinterpretar(src) salvo
+				// en lo que src escribio desde la sincronizacion: se copia solo eso, con la MISMA correspondencia
+				// texel-pixel que la copia entera (solo 16<->32 bits a escala 1x, sin desplazamientos: entera).
+				static int stvParcial = -1;
+				if (stvParcial < 0) stvParcial = StvPropDef("debug.stv.reinterp", 1);
+				int r[4];
+				const bool parcialOk = stvParcial >= 1 && scaleFactorX != 1.0f && src->renderScaleFactor == 1.0f && dst->renderScaleFactor == 1.0f &&
+					source.xOffset == 0 && source.yOffset == 0 && src->fbo && dst->fbo && draw_->StvAliasParcial(src->fbo, dst->fbo, r);
+				static int nP = 0, nV = 0, nC = 0;
+				if (parcialOk) {
+					if (r[2] > r[0] && r[3] > r[1]) {
+						// alinear x a la relacion de pixeles (565->8888: pares de 565 hacen un 8888)
+						const int al = scaleFactorX < 1.0f ? (int)(1.0f / scaleFactorX + 0.5f) : 1;
+						const int sx1 = (r[0] / al) * al, sx2 = std::min(((r[2] + al - 1) / al) * al, (int)srcWidth);
+						const int sy1 = r[1], sy2 = std::min(r[3], (int)srcHeight);
+						if (sx2 > sx1 && sy2 > sy1)
+							BlitUsingRaster(src->fbo, (float)sx1, (float)sy1, (float)sx2, (float)sy2,
+								dst->fbo, sx1 * scaleFactorX, (float)sy1, sx2 * scaleFactorX, (float)sy2, false, dst->renderScaleFactor, pipeline, pass_name);
+						nP++;
+					} else {
+						nV++;   // nada escrito desde la sincronizacion: no hay que copiar nada
+					}
+				} else {
+					BlitUsingRaster(src->fbo, 0.0f, 0.0f, srcWidth, srcHeight,
+						dst->fbo, dstX1, dstY1, dstX2, dstY2, false, dst->renderScaleFactor, pipeline, pass_name);
+					nC++;
+				}
+				if (stvParcial >= 1 && scaleFactorX != 1.0f && src->fbo && dst->fbo) draw_->StvAliasSincronizado(src->fbo, dst->fbo);
+				if (stvParcial >= 2 && (nP + nV + nC) % 600 == 1) STV_LOG("STVREINTERP: parciales=%d vacias=%d enteras=%d", nP, nV, nC);
 			}
 
 			if (scaleFactorX == 1.0f && dst->z_address == src->z_address && dst->z_stride == src->z_stride) {
@@ -1097,9 +1273,18 @@ Draw2DPipeline *FramebufferManagerCommon::GetReinterpretPipeline(GEBufferFormat 
 	return pipeline;
 }
 
+void FramebufferManagerCommon::StvSoltarGemela(VirtualFramebuffer *v) {
+	if (v->stvGemela && v->stvGemela != v->fbo)
+		v->stvGemela->Release();
+	v->stvGemela = nullptr;
+	v->stvGemelaDe = nullptr;
+	v->stvGemelaLista = false;
+}
+
 void FramebufferManagerCommon::DestroyFramebuf(VirtualFramebuffer *v) {
 	// Notify the texture cache of both the color and depth buffers.
 	textureCache_->NotifyFramebuffer(v, NOTIFY_FB_DESTROYED);
+	StvSoltarGemela(v);  // STV_AUTOTEX_ALTERNA_v1
 	if (v->fbo) {
 		v->fbo->Release();
 		v->fbo = nullptr;
@@ -1118,6 +1303,69 @@ void FramebufferManagerCommon::DestroyFramebuf(VirtualFramebuffer *v) {
 
 	readbackShadows_.erase(v);
 	delete v;
+}
+
+// STV_FUSION_LUZ_v1 (arco Colin McRae, 2026-10-22): el juego termina el buffer de luz B y reabre el cuadro A solo para
+// multiplicarlo por B a pantalla completa (A = B * A). En la Mali reabrir A cuesta cargar su color y precargar su depth
+// (~2 ms a 1271x720). Si el draw es EXACTAMENTE ese patron, se retoma el pase de B (que todavia es el ultimo de la cola),
+// el mismo draw lee A en lugar de B (B * A: el mismo producto, el mismo mapeo de UV porque A y B son iguales) y despues
+// A pasa a usar la imagen de B y B la de A. Todo lo que el juego dibuja despues en A sigue en ese pase. B queda con el
+// contenido viejo de A: en este juego nadie lee B despues del multiplicado (al cuadro siguiente se llena entero).
+// Condiciones (cada una con su razon): ver abajo. Por juego (StvFusionLuz) o prop debug.stv.cmr.fusion (0/1).
+bool FramebufferManagerCommon::StvFusionarLuz(VirtualFramebuffer *tex) {
+	static int modo = -2;
+	if (modo == -2) modo = StvPropDef("debug.stv.cmr.fusion", -1);
+	const bool activo = modo >= 0 ? modo == 1 : PSP_CoreParameter().compat.flags().StvFusionLuz;
+	if (!activo || !StvAbActivo())
+		return false;
+	static int nHechas = 0, nPatron = 0, nFallas = 0, ultimoFlip = 0;
+	const bool diag = StvPropInt("debug.stv.cmr.diag") >= 1;
+	if (diag && gpuStats.totals.numFlips - ultimoFlip >= 300) {
+		STV_LOG("STVFUSION: en %d cuadros %d multiplicados con el patron, %d fusionados, %d no se pudo retomar el pase", gpuStats.totals.numFlips - ultimoFlip, nPatron, nHechas, nFallas);
+		nHechas = nPatron = nFallas = 0; ultimoFlip = gpuStats.totals.numFlips;
+	}
+	VirtualFramebuffer *A = currentRenderVfb_;
+	VirtualFramebuffer *B = tex;
+	if (!A || !B || A == B || !A->fbo || !B->fbo || !useBufferedRendering_)
+		return false;
+	// El draw: un multiplicado puro, sin nada que dependa de cual de los dos sea textura y cual destino.
+	if (!gstate.isModeThrough() || gstate.isModeClear() || !gstate.isTextureMapEnabled())
+		return false;
+	if (!gstate.isAlphaBlendEnabled() || gstate.getBlendEq() != GE_BLENDMODE_MUL_AND_ADD ||
+		gstate.getBlendFuncA() != GE_SRCBLEND_DSTCOLOR || gstate.getBlendFuncB() != GE_DSTBLEND_FIXB || gstate.getFixB() != 0)
+		return false;
+	// DECAL sobre RGB: el color del fragmento es el texel tal cual (sin el color del vertice ni redondeos intermedios), asi
+	// que texel(B) * dst(A) == texel(A) * dst(B) bit a bit. Sin color doubling ni niebla (through no la usa).
+	if (gstate.getTextureFunction() != GE_TEXFUNC_DECAL || gstate.isTextureAlphaUsed() || gstate.isColorDoublingEnabled())
+		return false;
+	if ((gstate.isDepthTestEnabled() && gstate.getDepthTestFunction() != GE_COMP_ALWAYS) || gstate.isDepthWriteEnabled() ||
+		gstate.isStencilTestEnabled() || (gstate.isAlphaTestEnabled() && gstate.getAlphaTestFunction() != GE_COMP_ALWAYS) ||
+		gstate.isColorTestEnabled() || gstate.isLogicOpEnabled() || gstate.getColorMask() != 0)
+		return false;
+	// Los dos framebuffers: mismo formato, tamaño y escala, con la MISMA imagen de depth (si no, cambiar las imagenes de
+	// color de lugar les cambiaria el depth). B sin gemela (la alternancia la tiene atada a su imagen).
+	if (A->fb_format != B->fb_format || A->fb_stride != B->fb_stride || A->width != B->width || A->height != B->height ||
+		A->renderWidth != B->renderWidth || A->renderHeight != B->renderHeight || A->renderScaleFactor != B->renderScaleFactor ||
+		B->stvGemela || !draw_->StvZCompartido(A->fbo, B->fbo))
+		return false;
+	nPatron++;
+	// El pase de A recien abierto tiene que estar vacio y el anterior tiene que ser el de B.
+	if (!draw_->StvVolverAlPaso(B->fbo, A->fbo)) {
+		nFallas++;
+		return false;
+	}
+	std::swap(A->fbo, B->fbo);
+	if (A->stvGemela) {   // la gemela de A sirve para cualquier imagen de A del mismo tamaño (comparte el depth)
+		A->stvGemelaDe = A->fbo;
+		A->stvGemelaLista = false;
+	}
+	A->colorBindSeq = GetBindSeqCount();
+	DiscardFramebufferCopy();
+	textureCache_->ForgetLastTexture();
+	shaderManager_->DirtyLastShader();
+	gstate_c.Dirty(DIRTY_VIEWPORTSCISSOR_STATE | DIRTY_BLEND_STATE | DIRTY_RASTER_STATE | DIRTY_DEPTHSTENCIL_STATE | DIRTY_TEXTURE_IMAGE);
+	nHechas++;
+	return true;
 }
 
 bool FramebufferManagerCommon::BlitFramebufferDepth(VirtualFramebuffer *src, VirtualFramebuffer *dst, bool allowSizeMismatch) {
@@ -1159,6 +1407,57 @@ bool FramebufferManagerCommon::BlitFramebufferDepth(VirtualFramebuffer *src, Vir
 		useRaster = false;
 	}
 
+	// STV_ZCOMPARTIDO_v1: la misma imagen de depth: copiarla sobre si misma no cambia nada (y seria un feedback loop).
+	if (draw_->StvZCompartido(src->fbo, dst->fbo)) {
+		dst->stvZVer = src->stvZVer;
+		return true;
+	}
+
+	// STV_ZVERSION_v1 (arco Colin McRae, 2026-10-21): si el depth de dst ya ES el de src (misma version: dst lo
+	// recibio de src por una copia y ninguno de los dos se escribio desde entonces), la copia no cambia nada.
+	// Colin McRae dibuja en A, pasa a B (mismo Z, B solo LEE el depth: test EQUAL sin escritura) y vuelve a A:
+	// PPSSPP copiaba el depth de B a A (el mismo que A le habia dado), a pantalla completa con gl_FragDepth.
+	// Valvula debug.stv.cmr.zver (1 por defecto; 0 = copia siempre, como upstream).
+	static int stvZVerModo = -1;
+	if (stvZVerModo < 0) stvZVerModo = StvPropDef("debug.stv.cmr.zver", 1);
+	static int stvZSalteadas = 0;
+	const bool stvMismoZ = src->stvZVer != 0 && src->stvZVer == dst->stvZVer && w == src->renderWidth && h == src->renderHeight &&
+		src->renderWidth == dst->renderWidth && src->renderHeight == dst->renderHeight;
+	if (StvPropInt("debug.stv.cmr.diag") == 2) {   // STV_CMR_DIAG_v1: cada copia, 1 cuadro de cada 120
+		if (gpuStats.totals.numFlips % 120 == 0)
+			STV_LOG("STVZDET f=%d %08x(v%u) -> %08x(v%u) %s", gpuStats.totals.numFlips, src->fb_address, src->stvZVer, dst->fb_address, dst->stvZVer,
+				(stvZVerModo >= 1 && stvMismoZ) ? "SALTEADA" : "copia");
+	}
+	if (stvZVerModo >= 1 && stvMismoZ && StvAbActivo()) {  // con debug.stv.abgate=1, solo en la fase B del A/B por marca
+		stvZSalteadas++;
+		return true;
+	}
+
+	// STV_CMR_DIAG_v1 (arco Colin McRae, 2026-10-21): censo de las copias de profundidad entre framebuffers que
+	// comparten el Z (STVZCOPIA cada 120 cuadros con debug.stv.cmr.diag=1) y valvula de INSTRUMENTO
+	// debug.stv.cmr.zcopia=1 que las saltea (rompe la imagen a proposito: mide cuanto cuestan).
+	{
+		static int nCopias = 0, ultimoFlip = 0;
+		nCopias++;
+		if (StvPropInt("debug.stv.cmr.diag") == 1 && gpuStats.totals.numFlips - ultimoFlip >= 120) {
+			STV_LOG("STVZCOPIA: %.2f por cuadro, salteadas %.2f (%08x %dx%d -> %08x %dx%d, raster=%d copy=%d blit=%d)", nCopias / (float)(gpuStats.totals.numFlips - ultimoFlip),
+				stvZSalteadas / (float)(gpuStats.totals.numFlips - ultimoFlip),
+				src->fb_address, src->renderWidth, src->renderHeight, dst->fb_address, dst->renderWidth, dst->renderHeight,
+				(int)(draw_->GetDeviceCaps().fragmentShaderDepthWriteSupported && draw_->GetDeviceCaps().textureDepthSupported),
+				(int)draw_->GetDeviceCaps().framebufferSeparateDepthCopySupported, (int)draw_->GetDeviceCaps().framebufferDepthBlitSupported);
+			nCopias = 0; stvZSalteadas = 0; ultimoFlip = gpuStats.totals.numFlips;
+		}
+		if (StvPropInt("debug.stv.cmr.zcopia") == 1)
+			return true;
+	}
+
+	// STV_ZCOPIA_IMAGEN_v1 (arco Colin McRae): debug.stv.cmr.zmodo=1 copia el depth con vkCmdCopyImage (sin shader,
+	// sin gl_FragDepth ni test tardio; el pase destino lo CARGA) en vez de dibujarlo. Mismo resultado (24 bits).
+	static int stvZModo = -1;
+	if (stvZModo < 0) stvZModo = StvPropDef("debug.stv.cmr.zmodo", 0);
+	if (stvZModo == 1 && useCopy && src->renderWidth == dst->renderWidth && src->renderHeight == dst->renderHeight && StvAbActivo())
+		useRaster = false;
+
 	// Some GPUs can copy depth but only if stencil gets to come along for the ride. We only want to use this if there is no blit functionality.
 	if (useRaster) {
 		BlitUsingRaster(src->fbo, 0, 0, w, h, dst->fbo, 0, 0, w, h, false, dst->renderScaleFactor, Get2DPipeline(Draw2DShader::DRAW2D_COPY_DEPTH), "BlitDepthRaster");
@@ -1172,13 +1471,18 @@ bool FramebufferManagerCommon::BlitFramebufferDepth(VirtualFramebuffer *src, Vir
 	} else {
 		return false;
 	}
+	// STV_ZVERSION_v1: copia entera (mismo tamaño de render) = mismo contenido; parcial = contenido nuevo.
+	if (src->renderWidth == dst->renderWidth && src->renderHeight == dst->renderHeight && w == src->renderWidth && h == src->renderHeight)
+		dst->stvZVer = src->stvZVer;
+	else
+		StvZNueva(dst);
 
 	draw_->Invalidate(InvalidationFlags::CACHED_RENDER_STATE);
 	return true;
 }
 
 // Copies a rectangle of depth (in render pixels) between two framebuffers, by whichever means the device has.
-void FramebufferManagerCommon::CopyDepthRect(Draw::Framebuffer *src, int srcX, int srcY, Draw::Framebuffer *dst, int dstX, int dstY, int w, int h, int scaleFactor, const char *tag) {
+void FramebufferManagerCommon::CopyDepthRect(Draw::Framebuffer *src, int srcX, int srcY, Draw::Framebuffer *dst, int dstX, int dstY, int w, int h, float scaleFactor, const char *tag) {
 	const Draw::DeviceCaps &caps = draw_->GetDeviceCaps();
 	const bool sameSamples = src->MultiSampleLevel() == dst->MultiSampleLevel();
 	// Only a copy takes all the samples, and blits of multisampled buffers aren't supported at all.
@@ -1297,6 +1601,7 @@ void FramebufferManagerCommon::NotifyRenderFramebufferSwitched(VirtualFramebuffe
 			float clearDepth = 0.0f;
 			if (vfb->usageFlags & FB_USAGE_INVALIDATE_DEPTH) {
 				depthAction = Draw::RPAction::CLEAR;
+				StvZNueva(vfb);  // STV_ZVERSION_v1
 				vfb->usageFlags &= ~FB_USAGE_INVALIDATE_DEPTH;
 			}
 			draw_->BindFramebufferAsRenderTarget(vfb->fbo, {Draw::RPAction::KEEP, depthAction, Draw::RPAction::KEEP, 0, clearDepth}, "FBSwitch");
@@ -1450,6 +1755,8 @@ void FramebufferManagerCommon::DrawPixels(VirtualFramebuffer *vfb, int dstX, int
 		WARN_LOG_ONCE(drawPixelsDepth, Log::G3D, "Can't draw pixels to depth (%s): no fragment depth writes", tag);
 		return;
 	}
+	if (channel == RASTER_DEPTH)
+		StvZNueva(vfb);  // STV_ZVERSION_v1
 	textureCache_->ForgetLastTexture();
 	if (vfb && channel == RASTER_COLOR) {
 		vfb->convertedFromSeq = -1;
@@ -1570,6 +1877,13 @@ bool FramebufferManagerCommon::BindFramebufferAsColorTexture(int stage, VirtualF
 	bool skipCopy = !(flags & BINDFBCOLOR_MAY_COPY);
 
 	// Currently rendering to this framebuffer. Need to make a copy.
+	// STV_CMR_DIAG_v1 (INSTRUMENTO, rompe la imagen): debug.stv.cmr.sinauto=1 saltea los draws que se texturizan con su
+	// propio destino (en Colin McRae, el desenfoque de lo lejano): mide cuanto cuesta el efecto con su corte de pase.
+	if (!skipCopy && framebuffer == currentRenderVfb_ && StvPropInt("debug.stv.cmr.sinauto") == 1) {
+		draw_->BindTexture(stage, nullptr);
+		gstate_c.skipDrawReason |= SKIPDRAW_BAD_FB_TEXTURE;
+		return false;
+	}
 	if (!skipCopy && framebuffer == currentRenderVfb_) {
 		// Self-texturing, need a copy currently (some backends can potentially support it though).
 		WARN_LOG_ONCE(selfTextureCopy, Log::G3D, "Attempting to texture from current render target (src=%08x / target=%08x / flags=%d), making a copy", framebuffer->fb_address, currentRenderVfb_->fb_address, flags);
@@ -1619,7 +1933,104 @@ bool FramebufferManagerCommon::BindFramebufferAsColorTexture(int stage, VirtualF
 			return true;
 		}
 
+		// STV_AUTOTEX_ALTERNA_v1 (arco GoS 1:1 STV, 2026-10-02): autotextura SIN copia. En la Mali cada
+		// copia de autotextura es un paso de GPU con su vaciado (~2 trabajos de fragmentos): en el bloom
+		// de Ghost of Sparta son 6 por cuadro y la GPU queda parada ~0,4 ms. En vez de copiar la region
+		// que se va a leer, el pase sigue en una imagen GEMELA: primero se le recompone lo que le falta
+		// (lo escrito en la imagen actual desde la ultima vez, rectangulo que lleva el render manager)
+		// con un dibujo 1:1 dentro del mismo pase, y el draw del juego lee la imagen anterior, que ya no
+		// es destino. Legal en Vulkan y exacto: la gemela termina con el mismo contenido. Solo color
+		// sin depth en uso, sin MSAA, una sola capa. debug.stv.alterna: 1 = activo (defecto desde f116), 0 = copia
+		// como antes, 2 = diagnostico (recompone el buffer entero en cada intercambio). Validado: GoS identico al
+		// bit a copiar el buffer entero, Dante identico al bit, GoW/GTA/Spider-Man/Tekken sin regresion.
+		{
+			static int stvAlterna = -1;
+			if (stvAlterna < 0) stvAlterna = StvPropDef("debug.stv.alterna", 1);
+			{
+				static int avisos = 0;
+				if (stvAlterna >= 1 && avisos < 6) {
+					avisos++;
+					STV_LOG("STVALTERNA candidato %08x: soporte=%d fbo=%d capa=%d msaa=%d usage=%x", framebuffer->fb_address, (int)draw_->StvSucioSoportado(),
+						framebuffer->fbo ? 1 : 0, layer, framebuffer->fbo ? framebuffer->fbo->MultiSampleLevel() : -1, (unsigned)framebuffer->usageFlags);
+				}
+			}
+			// STV_ALTERNA_Z_v1 (arco Colin McRae, 2026-10-21): con depth en uso la gemela COMPARTE la imagen de depth
+			// (STV_ZCOMPARTIDO_v1): alternar el color ya no pierde el depth. Colin McRae lee su propio cuadro (un
+			// desenfoque de lo lejano, corrido 1 pixel) en medio de la escena: era una copia entera por cuadro.
+			// debug.stv.cmr.alternaz=0 vuelve a excluir los framebuffers con depth.
+			static int stvAlternaZ = -1;
+			if (stvAlternaZ < 0) stvAlternaZ = StvPropDef("debug.stv.cmr.alternaz", 1);
+			const bool stvUsaZ = (framebuffer->usageFlags & FB_USAGE_RENDER_DEPTH) != 0;
+			if (stvAlterna >= 1 && !maskRead && draw_->StvSucioSoportado() && framebuffer->fbo && (layer == 0 || layer == -1) && framebuffer->fbo->Layers() == 1 &&
+				framebuffer->fbo->MultiSampleLevel() == 0 && (!stvUsaZ || stvAlternaZ >= 1)) {
+				int stvR[4];
+				if (stvAlternaPaso_ == framebuffer && framebuffer->stvGemela && framebuffer->stvGemelaLista && !draw_->StvSucio(framebuffer->fbo, stvR)) {
+					// Ya se alterno y desde entonces no se escribio nada: la gemela tiene el mismo contenido.
+					// (Si se escribio, hay que alternar de nuevo: la copia original cortaba el pase y la lectura
+					// veia esos draws. Saltear eso daba 0,17 % de pixeles distintos en el bloom de GoS.)
+					draw_->BindFramebufferAsTexture(framebuffer->stvGemela, stage, Draw::Aspect::COLOR_BIT, layer);
+					return true;
+				}
+				Draw::Framebuffer *a = framebuffer->fbo;
+				if (framebuffer->stvGemela && (framebuffer->stvGemelaDe != a || framebuffer->stvGemela->Width() != a->Width() || framebuffer->stvGemela->Height() != a->Height() ||
+					(stvUsaZ && !draw_->StvZCompartido(a, framebuffer->stvGemela))))  // STV_ALTERNA_Z_v1: una gemela sin el depth de a no sirve
+					StvSoltarGemela(framebuffer);
+				if (!framebuffer->stvGemela) {
+					char tag[160];
+					snprintf(tag, sizeof(tag), "%s_gemela", a->Tag());
+					Draw::FramebufferDesc gd{ a->Width(), a->Height(), 1, a->Layers(), 0, true, tag };
+					gd.stvZCompartir = a;  // STV_ALTERNA_Z_v1: la gemela usa SIEMPRE el depth de a (misma memoria de la PSP)
+					framebuffer->stvGemela = draw_->CreateFramebuffer(gd);
+					framebuffer->stvGemelaLista = false;
+				}
+				Draw::Framebuffer *b = framebuffer->stvGemela;
+				if (b && stvUsaZ && !draw_->StvZCompartido(a, b))
+					b = nullptr;  // sin depth compartido no se puede alternar: copia como upstream (mas abajo)
+				if (b) {
+					int r[4] = { 0, 0, a->Width(), a->Height() };
+					bool hay = draw_->StvSucio(a, r);
+					if (!framebuffer->stvGemelaLista || stvAlterna >= 2) { r[0] = 0; r[1] = 0; r[2] = a->Width(); r[3] = a->Height(); hay = true; }  // 2 = diagnostico: todo
+					draw_->BindFramebufferAsRenderTarget(b, { Draw::RPAction::KEEP, Draw::RPAction::KEEP, Draw::RPAction::KEEP }, "STVAlterna");
+					if (hay) {
+						BlitUsingRaster(a, (float)r[0], (float)r[1], (float)r[2], (float)r[3], b, (float)r[0], (float)r[1], (float)r[2], (float)r[3],
+							false, framebuffer->renderScaleFactor, Get2DPipeline(DRAW2D_COPY_COLOR), "STVAlternaSync");
+					}
+					draw_->Invalidate(InvalidationFlags::CACHED_RENDER_STATE);  // como RebindFramebuffer
+					shaderManager_->DirtyLastShader();
+					draw_->StvSucioLimpiar(a);
+					draw_->StvSucioLimpiar(b);
+					framebuffer->fbo = b;
+					framebuffer->stvGemela = a;
+					framebuffer->stvGemelaDe = b;
+					framebuffer->stvGemelaLista = true;
+					stvAlternaPaso_ = framebuffer;
+					draw_->BindFramebufferAsTexture(a, stage, Draw::Aspect::COLOR_BIT, layer);
+					gpuStats.perFrame.numCopiesForSelfTex++;
+					{
+						static int n = 0;
+						if ((++n % 600) == 1)
+							STV_LOG("STVALTERNA: %08x %dx%d sync %d,%d-%d,%d (%s)", framebuffer->fb_address, a->Width(), a->Height(), r[0], r[1], r[2], r[3], hay ? "con dibujo" : "nada que recomponer");
+					}
+					return true;
+				}
+			}
+		}
 		Draw::Framebuffer *renderCopy = GetTempFBO(maskRead ? TempFBO::MASK_COPY : TempFBO::COPY, framebuffer->renderWidth, framebuffer->renderHeight);
+		// STV_NOCOPY_v1 (instrumento, arco GoS 1:1 STV): debug.stv.nocopy=1 NO copia (se samplea la copia
+		// vieja): mide cuanto cuestan las copias de autotextura y los cortes de pase. Rompe la imagen.
+		static int stvNoCopy = -1;
+		if (stvNoCopy < 0) stvNoCopy = StvPropInt("debug.stv.nocopy");
+		if (renderCopy && stvNoCopy == 1) {
+			draw_->BindFramebufferAsTexture(renderCopy, stage, Draw::Aspect::COLOR_BIT, layer);
+			return true;
+		}
+		if (renderCopy && stvNoCopy == 2) {   // sin copia pero con el corte de pase: separa los dos costos
+			// Un paso vacio KEEP sobre la temporal (el ejecutor lo saltea) obliga a cerrar el pase actual.
+			draw_->BindFramebufferAsRenderTarget(renderCopy, { Draw::RPAction::KEEP, Draw::RPAction::KEEP, Draw::RPAction::KEEP }, "STVNoCopyCorte");
+			RebindFramebuffer("After BindFramebufferAsColorTexture");
+			draw_->BindFramebufferAsTexture(renderCopy, stage, Draw::Aspect::COLOR_BIT, layer);
+			return true;
+		}
 		if (renderCopy) {
 			VirtualFramebuffer copyInfo = *framebuffer;
 			copyInfo.fbo = renderCopy;
@@ -1676,6 +2087,50 @@ void FramebufferManagerCommon::CopyFramebufferForColorTexture(VirtualFramebuffer
 	if (SelfTextureReadRect(src, flags, &x, &y, &w, &h)) {
 		// We'll have to reapply these next time since we cropped to UV.
 		gstate_c.Dirty(DIRTY_TEXTURE_PARAMS);
+	}
+
+	// STV_SELFCOPY_RECT_v1 (arco Dante, 2026-10-01): sin cotas de UV (el camino de arriba solo las
+	// tiene en through mode, y el bloom de Dante's Inferno NO es through) se copiaba el framebuffer
+	// ENTERO en cada autotextura: ~15 copias de 1024x544 por cuadro, ~9 ms de GPU. Pero la textura
+	// es una SUB-REGION conocida del framebuffer (offset + tamaño de la textura, una piramide de
+	// desenfoque 256x128 -> 16x8): lo unico que el draw puede leer es ese rectangulo. Se copia
+	// solo eso, con 1 px de margen para el bilineal. Exacto mientras el formato de la textura sea
+	// el del framebuffer (mapeo 1:1). debug.stv.selfcopy: 0 = como upstream, 2 = recorte
+	// (defecto), 1 = instrumento + recorte.
+	{
+		static int stvRect = -1;
+		if (stvRect < 0) stvRect = StvPropDef("debug.stv.selfcopy", 2);
+		if (stvRect >= 1 && stvRect != 9 && !(*partial) && x == 0 && y == 0 && w == src->drawnWidth && h == src->drawnHeight &&
+			(flags & BINDFBCOLOR_APPLY_TEX_OFFSET) && (int)gstate.getTextureFormat() <= 3 &&
+			(int)gstate.getTextureFormat() == (int)src->fb_format) {
+			int tw = gstate.getTextureWidth(0), th = gstate.getTextureHeight(0);
+			int rx = gstate_c.curTextureXOffset - 1, ry = gstate_c.curTextureYOffset - 1;
+			int rx2 = gstate_c.curTextureXOffset + tw + 1, ry2 = gstate_c.curTextureYOffset + th + 1;
+			rx = std::max(rx, 0); ry = std::max(ry, 0);
+			rx2 = std::min(rx2, (int)src->drawnWidth); ry2 = std::min(ry2, (int)src->drawnHeight);
+			if (rx2 > rx && ry2 > ry && (rx2 - rx) * (ry2 - ry) < (int)src->drawnWidth * (int)src->drawnHeight) {
+				x = rx; y = ry; w = rx2 - rx; h = ry2 - ry;
+			}
+		}
+	}
+
+	// STV_SELFCOPY_v1 (instrumento, arco Dante): por que la copia de autotextura no se recorta.
+	// debug.stv.selfcopy=1 -> las primeras 64 copias y despues 1 de cada 400, a logcat (tag STV).
+	{
+		static int stvSc = -1;
+		static int stvScN = 0;
+		if (stvSc < 0) stvSc = StvPropInt("debug.stv.selfcopy");
+		if (stvSc == 1) {
+			stvScN++;
+			if (stvScN <= 64 || (stvScN % 400) == 0) {
+				STV_LOG("STVSELFCOPY n=%d fb=%08x tex=%08x thr=%d flags=%d vb=U%d..%d V%d..%d off=%.0f,%.0f drawn=%dx%d tw=%dx%d sc=%d,%d-%d,%d -> %d,%d %dx%d",
+					stvScN, src->fb_address, gstate.getTextureAddress(0), gstate.isModeThrough() ? 1 : 0, flags,
+					gstate_c.vertBounds.minU, gstate_c.vertBounds.maxU, gstate_c.vertBounds.minV, gstate_c.vertBounds.maxV,
+					(float)gstate_c.curTextureXOffset, (float)gstate_c.curTextureYOffset, src->drawnWidth, src->drawnHeight,
+					gstate.getTextureWidth(0), gstate.getTextureHeight(0),
+					gstate.getScissorX1(), gstate.getScissorY1(), gstate.getScissorX2(), gstate.getScissorY2(), x, y, w, h);
+			}
+		}
 	}
 
 	if (x < src->drawnWidth && y < src->drawnHeight && w > 0 && h > 0) {
@@ -2170,6 +2625,7 @@ void FramebufferManagerCommon::ResizeFramebufFBO(VirtualFramebuffer *vfb, int w,
 	_dbg_assert_(w > 0);
 	_dbg_assert_(h > 0);
 	VirtualFramebuffer old = *vfb;
+	StvZNueva(vfb);  // STV_ZVERSION_v1: fbo nuevo (o recreado), depth de otro origen
 
 	int oldWidth = vfb->bufferWidth;
 	int oldHeight = vfb->bufferHeight;
@@ -2212,15 +2668,53 @@ void FramebufferManagerCommon::ResizeFramebufFBO(VirtualFramebuffer *vfb, int w,
 		force1x = true;
 	}
 
+	// STV_FBESCALA_v1 (arco GoS 1:1 STV, 2026-10-01): framebuffers auxiliares listados POR JUEGO
+	// (direccion de VRAM, cualquier formato: la vista 565 y la 8888 de la misma memoria van juntas)
+	// que se renderizan a una escala menor que la de la escena. Es la misma idea que BloomHack, pero
+	// elegida por buffer: en Ghost of Sparta el mapa de sombras (04161800/04181800, siluetas suaves
+	// proyectadas al piso) cuesta ~3 ms de GPU a 1271x720 entre reinterpretaciones 565<->8888 y las
+	// cuatro capas que lo samplean. Prop debug.stv.fbescala (centesimas, 0 = apagado) pisa al ini, para el A/B.
+	{
+		// (Se lee al crear/redimensionar cada FB, que pasa al arrancar el juego: para el A/B, relanzar.)
+		const int propEsc = StvPropDef("debug.stv.fbescala", -1);
+		const int esc = propEsc >= 0 ? propEsc : g_Config.iStvFbsEscala;
+		if (esc > 0 && !g_Config.sStvFbsReducidos.empty()) {
+			char dir[16];
+			snprintf(dir, sizeof(dir), "%08x", vfb->fb_address | 0x04000000);
+			// STV_FBESCALA_v1: una entrada "dir/ancho" (ej. 040cc000/256) elige ademas el ancho del buffer: Colin McRae
+			// usa la misma direccion para el buffer de luz (480) y el del destello del sol (256).
+			char dirAncho[24];
+			snprintf(dirAncho, sizeof(dirAncho), "%s/%d", dir, (int)vfb->width);
+			const size_t pDir = g_Config.sStvFbsReducidos.find(dir);
+			const bool conAncho = pDir != std::string::npos && pDir + 8 < g_Config.sStvFbsReducidos.size() && g_Config.sStvFbsReducidos[pDir + 8] == '/';
+			if (pDir != std::string::npos && (!conAncho || g_Config.sStvFbsReducidos.find(dirAncho) != std::string::npos)) {
+				const float f = esc / 100.0f;
+				if (f < renderScaleFactor_ && !force1x) {
+					vfb->renderScaleFactor = f;
+					vfb->renderWidth = (u16)StvEscalarDim(vfb->bufferWidth, f);
+					vfb->renderHeight = (u16)StvEscalarDim(vfb->bufferHeight, f);
+					static int avisos = 0;
+					if (avisos++ < 8)
+						ERROR_LOG(Log::FrameBuf, "STVFBESCALA: %s %s %dx%d -> escala %.2f (%dx%d)", dir, GeBufferFormatToString(vfb->fb_format), vfb->bufferWidth, vfb->bufferHeight, f, vfb->renderWidth, vfb->renderHeight);
+					goto stvFbEscalaHecha;
+				}
+			}
+		}
+	}
+
 	if (force1x && g_Config.iInternalResolution != 1) {
-		vfb->renderScaleFactor = 1;
+		vfb->renderScaleFactor = 1.0f;  // STV_ESCALA_v1: literal float
 		vfb->renderWidth = vfb->bufferWidth;
 		vfb->renderHeight = vfb->bufferHeight;
 	} else {
+		// STV_ESCALA_v1: tamanos de framebuffer con el redondeo unico. Con
+		// strides PSP multiplos de 4 y factores N/4 el producto es exacto
+		// (512*1.5=768) y el redondeo es identidad.
 		vfb->renderScaleFactor = renderScaleFactor_;
-		vfb->renderWidth = (u16)(vfb->bufferWidth * renderScaleFactor_);
-		vfb->renderHeight = (u16)(vfb->bufferHeight * renderScaleFactor_);
+		vfb->renderWidth = (u16)StvEscalarDim(vfb->bufferWidth, renderScaleFactor_);
+		vfb->renderHeight = (u16)StvEscalarDim(vfb->bufferHeight, renderScaleFactor_);
 	}
+stvFbEscalaHecha:
 
 	bool creating = old.bufferWidth == 0;
 	vfb->multisampled = ShouldMultisample(vfb);
@@ -2256,7 +2750,33 @@ void FramebufferManagerCommon::ResizeFramebufFBO(VirtualFramebuffer *vfb, int w,
 
 	gpuStats.perFrame.numFBOsCreated++;
 
-	vfb->fbo = draw_->CreateFramebuffer({ vfb->renderWidth, vfb->renderHeight, 1, GetFramebufferLayers(), vfb->multisampled ? msaaLevel_ : 0, true, tag });
+	// STV_ZCOMPARTIDO_v1 (arco Colin McRae, 2026-10-21): si otro framebuffer del mismo tamaño de render usa el MISMO
+	// depth buffer de la PSP (direccion y stride), el nuevo comparte su imagen de depth: en la PSP es una sola memoria,
+	// y asi no hacen falta las copias de depth entre ellos (Colin McRae: A0, A1 y el buffer de luz B, todos con el Z
+	// en 0x088000; la copia A->B costaba ~1,7 ms por cuadro a 1271x720). Por juego (STVZCompartido) o prop.
+	Draw::Framebuffer *stvZDe = nullptr;
+	{
+		const int prop = StvPropDef("debug.stv.zcomp", -1);
+		const bool activo = prop >= 0 ? prop == 1 : (g_Config.bStvZCompartido || PSP_CoreParameter().compat.flags().StvZCompartido);
+		if (activo && (msaaLevel_ == 0 || !vfb->multisampled) && GetFramebufferLayers() == 1 && vfb->z_address != 0 && vfb->z_stride != 0) {
+			for (auto v : vfbs_) {
+				if (v != vfb && v->fbo && v->z_address == vfb->z_address && v->z_stride == vfb->z_stride &&
+					v->renderWidth == vfb->renderWidth && v->renderHeight == vfb->renderHeight) {
+					stvZDe = v->fbo;
+					static int avisos = 0;
+					if (avisos++ < 12)
+						ERROR_LOG(Log::FrameBuf, "STVZCOMP: %08x comparte el depth %08x de %08x (%dx%d)", vfb->fb_address, vfb->z_address, v->fb_address, vfb->renderWidth, vfb->renderHeight);
+					break;
+				}
+			}
+		}
+	}
+	Draw::FramebufferDesc stvDesc{ vfb->renderWidth, vfb->renderHeight, 1, GetFramebufferLayers(), vfb->multisampled ? msaaLevel_ : 0, true, tag };
+	stvDesc.stvZCompartir = stvZDe;
+	vfb->fbo = draw_->CreateFramebuffer(stvDesc);
+	// Si de verdad comparte, NO se limpia el depth al enlazarlo (es el del compañero) ni se le copia el viejo encima.
+	const bool stvComparte = stvZDe && vfb->fbo && draw_->StvZCompartido(vfb->fbo, stvZDe);
+	const Draw::RPAction stvZAccion = stvComparte ? Draw::RPAction::KEEP : Draw::RPAction::CLEAR;
 	if (Memory::IsVRAMAddress(vfb->fb_address) && vfb->fb_stride != 0) {
 		NotifyMemInfo(MemBlockFlags::ALLOC, vfb->fb_address, vfb->BufferByteSize(RASTER_COLOR), tag, len);
 	}
@@ -2268,11 +2788,11 @@ void FramebufferManagerCommon::ResizeFramebufFBO(VirtualFramebuffer *vfb, int w,
 	if (old.fbo) {
 		INFO_LOG(Log::FrameBuf, "Resizing FBO for %08x : %dx%dx%s", vfb->fb_address, w, h, GeBufferFormatToString(vfb->fb_format));
 		if (vfb->fbo) {
-			draw_->BindFramebufferAsRenderTarget(vfb->fbo, { Draw::RPAction::CLEAR, Draw::RPAction::CLEAR, Draw::RPAction::CLEAR }, "ResizeFramebufFBO");
+			draw_->BindFramebufferAsRenderTarget(vfb->fbo, { Draw::RPAction::CLEAR, stvZAccion, stvZAccion }, "ResizeFramebufFBO");
 			if (!skipCopy) {
 				BlitFramebuffer(vfb, 0, 0, &old, 0, 0, std::min((u16)oldWidth, std::min(vfb->bufferWidth, vfb->width)), std::min((u16)oldHeight, std::min(vfb->height, vfb->bufferHeight)), 0, RASTER_COLOR, "BlitColor_ResizeFramebufFBO");
 			}
-			if (vfb->usageFlags & FB_USAGE_RENDER_DEPTH) {
+			if ((vfb->usageFlags & FB_USAGE_RENDER_DEPTH) && !stvComparte) {
 				BlitFramebuffer(vfb, 0, 0, &old, 0, 0, std::min((u16)oldWidth, std::min(vfb->bufferWidth, vfb->width)), std::min((u16)oldHeight, std::min(vfb->height, vfb->bufferHeight)), 0, RASTER_DEPTH, "BlitDepth_ResizeFramebufFBO");
 			}
 			// A color framebuffer from CreateRAMFramebuffer has no depth/stencil buffer to copy from.
@@ -2291,7 +2811,7 @@ void FramebufferManagerCommon::ResizeFramebufFBO(VirtualFramebuffer *vfb, int w,
 		fbosToDelete_.push_back(old.fbo);
 		draw_->BindFramebufferAsRenderTarget(vfb->fbo, { Draw::RPAction::KEEP, Draw::RPAction::KEEP, Draw::RPAction::KEEP }, "ResizeFramebufFBO");
 	} else {
-		draw_->BindFramebufferAsRenderTarget(vfb->fbo, { Draw::RPAction::CLEAR, Draw::RPAction::CLEAR, Draw::RPAction::CLEAR }, "ResizeFramebufFBO");
+		draw_->BindFramebufferAsRenderTarget(vfb->fbo, { Draw::RPAction::CLEAR, stvZAccion, stvZAccion }, "ResizeFramebufFBO");
 	}
 	DiscardFramebufferCopy();
 	currentRenderVfb_ = vfb;
@@ -2359,6 +2879,7 @@ static int ClampCopyRows(u32 srcAddr, int strideInBytes, int height, const char 
 }
 
 bool FramebufferManagerCommon::NotifyFramebufferCopy(u32 src, u32 dst, int size, GPUCopyFlag flags, u32 skipDrawReason) {
+	StvVramEscrita(dst, (unsigned)std::max(size, 0));  // STV_SOMBRA_RECORTE_v1
 	if (size == 0) {
 		return false;
 	}
@@ -2718,6 +3239,15 @@ bool FramebufferManagerCommon::FindTransferFramebuffer(u32 basePtr, int stride_p
 		}
 
 		if (vfb_byteStride != byteStride) {
+			// STV(aft) nivel 3: la escotilla de stride de abajo reinterpreta un
+			// bloque como "una linea" del framebuffer. Eso solo puede significar
+			// algo si los dos hablan del mismo tipo de pixel. Si el bpp de la
+			// transferencia no coincide con el del formato del vfb, no calza ni
+			// el stride ni el pixel: no es candidato.
+			// No toca el camino de stride que SI coincide (el else de mas abajo).
+			if ((u32)bpp != vfb_bpp) {
+				continue;
+			}
 			// Grand Knights History occasionally copies with a mismatching stride but a full line at a time.
 			// That's why we multiply by height, not width - this copy is a rectangle with the wrong stride but a line with the correct one.
 			// Makes it hard to detect the wrong transfers in e.g. God of War.
@@ -2829,10 +3359,11 @@ VirtualFramebuffer *FramebufferManagerCommon::CreateRAMFramebuffer(uint32_t fbAd
 	vfb->lastFrameNewSize = gpuStats.totals.numFlips;
 	// compat.ini's NativeResolutionFramebuffer, as in ResizeFramebufFBO.
 	const u32 nativeResAddress = PSP_CoreParameter().compat.flags().NativeResolutionFramebuffer;
-	const int scale = nativeResAddress != 0 && vfb->fb_address == nativeResAddress ? 1 : renderScaleFactor_;
+	const float scale = nativeResAddress != 0 && vfb->fb_address == nativeResAddress ? 1.0f : renderScaleFactor_;
 	vfb->renderScaleFactor = scale;
-	vfb->renderWidth = (u16)(vfb->width * scale);
-	vfb->renderHeight = (u16)(vfb->height * scale);
+	// STV_ESCALA_v1: tamanos con el redondeo unico (ver ResizeFramebufFBO).
+	vfb->renderWidth = (u16)StvEscalarDim(vfb->width, scale);
+	vfb->renderHeight = (u16)StvEscalarDim(vfb->height, scale);
 	vfb->bufferWidth = vfb->width;
 	vfb->bufferHeight = vfb->height;
 	vfb->fb_format = format == GE_FORMAT_DEPTH16 ? GE_FORMAT_8888 : format;
@@ -2891,7 +3422,7 @@ VirtualFramebuffer *FramebufferManagerCommon::FindDownloadTempBuffer(VirtualFram
 		nvfb->height = vfb->height;
 		nvfb->renderWidth = vfb->bufferWidth;
 		nvfb->renderHeight = vfb->bufferHeight;
-		nvfb->renderScaleFactor = 1;  // For readbacks we resize to the original size, of course.
+		nvfb->renderScaleFactor = 1.0f;  // For readbacks we resize to the original size, of course. (STV_ESCALA_v1: literal float; GoW no usa readbacks pero el camino queda correcto)
 		nvfb->bufferWidth = vfb->bufferWidth;
 		nvfb->bufferHeight = vfb->bufferHeight;
 		nvfb->fb_format = vfb->fb_format;
@@ -3007,6 +3538,8 @@ void FramebufferManagerCommon::ApplyClearToMemory(int x1, int y1, int x2, int y2
 }
 
 bool FramebufferManagerCommon::NotifyBlockTransferBefore(u32 dstBasePtr, int dstStride, int dstX, int dstY, u32 srcBasePtr, int srcStride, int srcX, int srcY, int width, int height, int bpp, u32 skipDrawReason) {
+	StvVramEscrita(dstBasePtr + (u32)((dstY * dstStride + dstX) * bpp), (unsigned)(std::max(height, 1) * dstStride * bpp));  // STV_SOMBRA_RECORTE_v1
+	stvBusq_.armado = false;   // STV(aft): solo lo arma la salida de :2796
 	if (!useBufferedRendering_) {
 		return false;
 	}
@@ -3024,6 +3557,29 @@ bool FramebufferManagerCommon::NotifyBlockTransferBefore(u32 dstBasePtr, int dst
 	// These modify the X/Y/W/H parameters depending on the memory offset of the base pointers from the actual buffers.
 	bool srcBuffer = FindTransferFramebuffer(srcBasePtr, srcStride, srcX, srcY, width, height, bpp, false, &srcRect);
 	bool dstBuffer = FindTransferFramebuffer(dstBasePtr, dstStride, dstX, dstY, width, height, bpp, true, &dstRect);
+
+	// STV(aft): le dejamos servida a NotifyBlockTransferAfter la busqueda que
+	// acabamos de hacer, para que no la repita (el TODO de upstream, mas abajo).
+	// FindTransferFramebuffer es una consulta PURA sobre vfbs_, asi que su
+	// resultado se puede reproducir mientras vfbs_ no cambie — y entre este
+	// punto y la llamada a After solo corren el memcpy sobre memoria emulada y
+	// la invalidacion de la cache de texturas, que no pueden tocarlo.
+	// Se invoca en los DOS desenlaces que devuelven false delegando en After:
+	// el de "subilo vos" (dstBuffer) y el de "aca no hay nada" (ni src ni dst),
+	// que MEDIDO en el aparato es el 93,3 % de las llamadas.
+	auto stvArmarBusqueda = [&]() {
+		stvBusq_.armado = true;
+		stvBusq_.srcBuffer = srcBuffer;
+		stvBusq_.dstBuffer = dstBuffer;
+		stvBusq_.nVfbs = vfbs_.size();
+		stvBusq_.dstBasePtr = dstBasePtr; stvBusq_.dstStride = dstStride;
+		stvBusq_.dstX = dstX; stvBusq_.dstY = dstY;
+		stvBusq_.srcBasePtr = srcBasePtr; stvBusq_.srcStride = srcStride;
+		stvBusq_.srcX = srcX; stvBusq_.srcY = srcY;
+		stvBusq_.width = width; stvBusq_.height = height; stvBusq_.bpp = bpp;
+		stvBusq_.srcRect = srcRect;
+		stvBusq_.dstRect = dstRect;
+	};
 
 	if (srcRect.channel == RASTER_DEPTH) {
 		// Ignore the found buffer if it's not 16-bit - we create a new more suitable one instead.
@@ -3175,18 +3731,20 @@ bool FramebufferManagerCommon::NotifyBlockTransferBefore(u32 dstBasePtr, int dst
 			if (pipeline) {
 				const char *pass_name = reinterpretStrings[(int)src->fb_format][(int)dst->fb_format];
 
-				int srcWidth = width * src->renderScaleFactor;
-				int srcHeight = height * src->renderScaleFactor;
-				int dstWidth = width * dst->renderScaleFactor;
-				int dstHeight = height * dst->renderScaleFactor;
+				// STV_ESCALA_v1: rects con el redondeo unico, identico en
+				// src y dst — mismo criterio en las dos puntas del blit.
+				int srcWidth = StvEscalarDim(width, src->renderScaleFactor);
+				int srcHeight = StvEscalarDim(height, src->renderScaleFactor);
+				int dstWidth = StvEscalarDim(width, dst->renderScaleFactor);
+				int dstHeight = StvEscalarDim(height, dst->renderScaleFactor);
 
-				int srcX1 = srcX * src->renderScaleFactor;
-				int srcY1 = srcY * src->renderScaleFactor;
+				int srcX1 = StvEscalarDim(srcX, src->renderScaleFactor);
+				int srcY1 = StvEscalarDim(srcY, src->renderScaleFactor);
 				int srcX2 = srcX1 + srcWidth;
 				int srcY2 = srcY1 + srcHeight;
 
-				int dstX1 = dstX * dst->renderScaleFactor;
-				int dstY1 = dstY * dst->renderScaleFactor;
+				int dstX1 = StvEscalarDim(dstX, dst->renderScaleFactor);
+				int dstY1 = StvEscalarDim(dstY, dst->renderScaleFactor);
 				int dstX2 = dstX1 + dstWidth;
 				int dstY2 = dstY1 + dstHeight;
 
@@ -3227,6 +3785,7 @@ bool FramebufferManagerCommon::NotifyBlockTransferBefore(u32 dstBasePtr, int dst
 
 		// Here we should just draw the pixels into the buffer. Return false to copy the memory first.
 		// NotifyBlockTransferAfter will take care of the rest.
+		stvArmarBusqueda();   // STV(aft)
 		return false;
 	} else if (srcBuffer) {
 		if (width == 48 && height == 48 && srcY == 224 && srcX == 432 && PSP_CoreParameter().compat.flags().TacticsOgreEliminateDebugReadback) {
@@ -3257,6 +3816,7 @@ bool FramebufferManagerCommon::NotifyBlockTransferBefore(u32 dstBasePtr, int dst
 		}
 		return false;  // Let the bit copy happen
 	} else {
+		stvArmarBusqueda();   // STV(aft): el desenlace mas comun, y el mas futil
 		return false;
 	}
 }
@@ -3288,10 +3848,27 @@ void FramebufferManagerCommon::NotifyBlockTransferAfter(u32 dstBasePtr, int dstS
 
 		BlockTransferRect dstRect{};
 		BlockTransferRect srcRect{};
+		bool srcBuffer, dstBuffer;
 
-		// These modify the X/Y/W/H parameters depending on the memory offset of the base pointers from the actual buffers.
-		bool srcBuffer = FindTransferFramebuffer(srcBasePtr, srcStride, srcX, srcY, width, height, bpp, false, &srcRect);
-		bool dstBuffer = FindTransferFramebuffer(dstBasePtr, dstStride, dstX, dstY, width, height, bpp, true, &dstRect);
+		// STV(aft): el TODO de arriba, hecho. Se reusa el resultado de Before si
+		// esta armado y los ONCE parametros calzan exactos (y vfbs_ no cambio de
+		// tamano). Ante el minimo desajuste se busca como upstream.
+		const bool stvCalza = stvBusq_.armado &&
+			stvBusq_.nVfbs == vfbs_.size() &&
+			stvBusq_.dstBasePtr == dstBasePtr && stvBusq_.dstStride == dstStride &&
+			stvBusq_.dstX == dstX && stvBusq_.dstY == dstY &&
+			stvBusq_.srcBasePtr == srcBasePtr && stvBusq_.srcStride == srcStride &&
+			stvBusq_.srcX == srcX && stvBusq_.srcY == srcY &&
+			stvBusq_.width == width && stvBusq_.height == height && stvBusq_.bpp == bpp;
+		stvBusq_.armado = false;   // se consume una sola vez, calce o no
+		if (stvCalza) {
+			srcBuffer = stvBusq_.srcBuffer;  srcRect = stvBusq_.srcRect;
+			dstBuffer = stvBusq_.dstBuffer;  dstRect = stvBusq_.dstRect;
+		} else {
+			// These modify the X/Y/W/H parameters depending on the memory offset of the base pointers from the actual buffers.
+			srcBuffer = FindTransferFramebuffer(srcBasePtr, srcStride, srcX, srcY, width, height, bpp, false, &srcRect);
+			dstBuffer = FindTransferFramebuffer(dstBasePtr, dstStride, dstX, dstY, width, height, bpp, true, &dstRect);
+		}
 
 		// A few games use this INSTEAD of actually drawing the video image to the screen, they just blast it to
 		// the backbuffer. Detect this and have the framebuffermanager draw the pixels.
@@ -3497,7 +4074,8 @@ Draw::Framebuffer *FramebufferManagerCommon::GetTempFBO(TempFBO reason, u16 w, u
 
 	bool z_stencil = reason == TempFBO::STENCIL || reason == TempFBO::DEPTH_SHIFT || reason == TempFBO::DEPTH_COPY;
 	char name[128];
-	snprintf(name, sizeof(name), "tempfbo_%s_%dx%d", TempFBOReasonToString(reason), w / renderScaleFactor_, h / renderScaleFactor_);
+	// STV_ESCALA_v1: cast al %d — es solo el nombre del FBO, cosmetico.
+	snprintf(name, sizeof(name), "tempfbo_%s_%dx%d", TempFBOReasonToString(reason), (int)(w / renderScaleFactor_), (int)(h / renderScaleFactor_));
 
 	Draw::Framebuffer *fbo = draw_->CreateFramebuffer({ w, h, 1, GetFramebufferLayers(), msaaLevel, z_stencil, name });
 	if (!fbo) {
@@ -3589,7 +4167,7 @@ bool FramebufferManagerCommon::ReadFramebufferForDebug(VirtualFramebuffer *vfb, 
 			tempVfb.fbo = tempFBO;
 			tempVfb.renderWidth = w;
 			tempVfb.renderHeight = h;
-			tempVfb.renderScaleFactor = maxScaleFactor;
+			tempVfb.renderScaleFactor = (float)maxScaleFactor;
 			BlitFramebuffer(&tempVfb, 0, 0, vfb, 0, 0, vfb->bufferWidth, vfb->bufferHeight, 0, RASTER_COLOR, "Blit_GetFramebuffer");
 
 			bound = tempFBO;
@@ -3622,7 +4200,7 @@ bool FramebufferManagerCommon::ReadFramebufferForDebug(VirtualFramebuffer *vfb, 
 	buffer.Allocate(w, h, GE_FORMAT_8888, flipY);
 	bool retval = draw_->CopyFramebufferToMemory(bound, Draw::Aspect::COLOR_BIT, x0, y0, w, h, Draw::DataFormat::R8G8B8A8_UNORM, buffer.GetData(), w, Draw::ReadbackMode::BLOCK, "GetFramebuffer");
 
-	buffer.SetScaleFactor(vfb->renderScaleFactor);
+	buffer.SetScaleFactor((int)(vfb->renderScaleFactor + 0.5f));  // STV_ESCALA_v1: GPUDebugBuffer guarda factor entero (debug); redondeo al mas cercano
 	// Don't need to increment gpu stats for readback count here, this is a debugger-only function.
 
 	// After a readback we'll have flushed and started over, need to dirty a bunch of things to be safe.
@@ -3685,7 +4263,7 @@ bool FramebufferManagerCommon::GetDepthbuffer(u32 fb_address, int fb_stride, u32
 	gstate_c.Dirty(DIRTY_TEXTURE_IMAGE | DIRTY_TEXTURE_PARAMS);
 	// That may have unbound the framebuffer, rebind to avoid crashes when debugging.
 	RebindFramebuffer("RebindFramebuffer - GetDepthbuffer");
-	buffer.SetScaleFactor(vfb->renderScaleFactor);
+	buffer.SetScaleFactor((int)(vfb->renderScaleFactor + 0.5f));  // STV_ESCALA_v1: GPUDebugBuffer guarda factor entero (debug); redondeo al mas cercano
 	return retval;
 }
 
@@ -3758,7 +4336,9 @@ void FramebufferManagerCommon::ReadbackFramebuffer(VirtualFramebuffer *vfb, int 
 	}
 
 	// Note that ReadbackDepthBufferSync can stretch on its own while converting data format, so we don't need to downscale in that case.
-	if (vfb->renderScaleFactor == 1 || channel == RASTER_DEPTH) {
+	// STV_ESCALA_v1: == 1.0f exacto (el factor es 1.0f o renderScaleFactor_,
+	// nunca un producto). GoW no usa readbacks; el camino queda correcto igual.
+	if (vfb->renderScaleFactor == 1.0f || channel == RASTER_DEPTH) {
 		// No need to stretch-blit
 	} else {
 		VirtualFramebuffer *nvfb = FindDownloadTempBuffer(vfb, channel);
@@ -3797,9 +4377,10 @@ void FramebufferManagerCommon::ReadbackFramebuffer(VirtualFramebuffer *vfb, int 
 
 	if (channel == RASTER_DEPTH) {
 		_assert_msg_(vfb && vfb->z_address != 0 && vfb->z_stride != 0, "Depth buffer invalid");
+		// STV_ESCALA_v1: rect del readback de depth con el redondeo unico.
 		ReadbackDepthbuffer(vfb->fbo,
-			x * vfb->renderScaleFactor, y * vfb->renderScaleFactor,
-			w * vfb->renderScaleFactor, h * vfb->renderScaleFactor, (uint16_t *)destPtr, stride, w, h, mode);
+			StvEscalarDim(x, vfb->renderScaleFactor), StvEscalarDim(y, vfb->renderScaleFactor),
+			StvEscalarDim(w, vfb->renderScaleFactor), StvEscalarDim(h, vfb->renderScaleFactor), (uint16_t *)destPtr, stride, w, h, mode);
 	} else {
 		draw_->CopyFramebufferToMemory(vfb->fbo, channel == RASTER_COLOR ? Draw::Aspect::COLOR_BIT : Draw::Aspect::DEPTH_BIT, x, y, w, h, destFormat, destPtr, stride, mode, "ReadbackFramebufferSync");
 	}
@@ -4156,6 +4737,8 @@ void FramebufferManagerCommon::DrawActiveTexture(float x, float y, float w, floa
 }
 
 void FramebufferManagerCommon::BlitFramebuffer(VirtualFramebuffer *dst, int dstX, int dstY, VirtualFramebuffer *src, int srcX, int srcY, int w, int h, int bpp, RasterChannel channel, const char *tag) {
+	if (channel == RASTER_DEPTH)
+		StvZNueva(dst);  // STV_ZVERSION_v1
 	if (!dst->fbo || !src->fbo || !useBufferedRendering_) {
 		// This can happen if they recently switched from non-buffered.
 		return;
@@ -4196,6 +4779,16 @@ void FramebufferManagerCommon::BlitFramebuffer(VirtualFramebuffer *dst, int dstX
 
 	bool useBlit = channel == RASTER_COLOR ? draw_->GetDeviceCaps().framebufferBlitSupported : false;
 	bool useCopy = channel == RASTER_COLOR ? draw_->GetDeviceCaps().framebufferCopySupported : false;
+	// STV_COPIARASTER_v1 (instrumento): debug.stv.copiaraster=1 hace por raster SOLO las copias de
+	// autotextura (CopyFBForColorTexture): en la Mali cada vkCmdCopyImage cuesta ~4 trabajos de fragmentos.
+	{
+		static int stvCr = -1;
+		if (stvCr < 0) stvCr = StvPropInt("debug.stv.copiaraster");
+		if (stvCr == 1 && tag && !strcmp(tag, "CopyFBForColorTexture")) {
+			useBlit = false;
+			useCopy = false;
+		}
+	}
 	if (src != dst && (dst == currentRenderVfb_ || dst->fbo->MultiSampleLevel() != 0 || src->fbo->MultiSampleLevel() != 0)) {
 		// If already bound, using either a blit or a copy is unlikely to be an optimization.
 		// So we're gonna use a raster draw instead. Also multisampling has problems with copies currently.
@@ -4214,6 +4807,11 @@ void FramebufferManagerCommon::BlitFramebuffer(VirtualFramebuffer *dst, int dstX
 		useBlit = true;
 	}
 
+	// STV_ESCALA_v1: este bloque YA trabajaba con factores float locales (por
+	// el ajuste de bpp); lo unico que cambia es que el producto->int pasa por
+	// el redondeo unico en vez del truncado implicito, mismo criterio en src
+	// y dst. Este es EL blit del feedback de GoW (BlitFramebuffer): src y dst
+	// reciben identico redondeo, asi que no hay drift entre iteraciones.
 	float srcXFactor = src->renderScaleFactor;
 	float srcYFactor = src->renderScaleFactor;
 	const int srcBpp = BufferFormatBytesPerPixel(src->Format(channel));
@@ -4221,10 +4819,10 @@ void FramebufferManagerCommon::BlitFramebuffer(VirtualFramebuffer *dst, int dstX
 		// If we do this, we're kinda in nonsense territory since the actual formats won't match (unless intentionally blitting black or white).
 		srcXFactor = (srcXFactor * bpp) / srcBpp;
 	}
-	int srcX1 = srcX * srcXFactor;
-	int srcX2 = (srcX + w) * srcXFactor;
-	int srcY1 = srcY * srcYFactor;
-	int srcY2 = (srcY + h) * srcYFactor;
+	int srcX1 = StvEscalarDim(srcX, srcXFactor);
+	int srcX2 = StvEscalarDim(srcX + w, srcXFactor);
+	int srcY1 = StvEscalarDim(srcY, srcYFactor);
+	int srcY2 = StvEscalarDim(srcY + h, srcYFactor);
 
 	float dstXFactor = dst->renderScaleFactor;
 	float dstYFactor = dst->renderScaleFactor;
@@ -4233,10 +4831,10 @@ void FramebufferManagerCommon::BlitFramebuffer(VirtualFramebuffer *dst, int dstX
 		// If we do this, we're kinda in nonsense territory since the actual formats won't match (unless intentionally blitting black or white).
 		dstXFactor = (dstXFactor * bpp) / dstBpp;
 	}
-	int dstX1 = dstX * dstXFactor;
-	int dstX2 = (dstX + w) * dstXFactor;
-	int dstY1 = dstY * dstYFactor;
-	int dstY2 = (dstY + h) * dstYFactor;
+	int dstX1 = StvEscalarDim(dstX, dstXFactor);
+	int dstX2 = StvEscalarDim(dstX + w, dstXFactor);
+	int dstY1 = StvEscalarDim(dstY, dstYFactor);
+	int dstY2 = StvEscalarDim(dstY + h, dstYFactor);
 
 	if (src == dst && srcX == dstX && srcY == dstY) {
 		// Let's just skip a copy where the destination is equal to the source.
@@ -4284,7 +4882,7 @@ void FramebufferManagerCommon::BlitUsingRaster(
 	Draw::Framebuffer *src, float srcX1, float srcY1, float srcX2, float srcY2,
 	Draw::Framebuffer *dest, float destX1, float destY1, float destX2, float destY2,
 	bool linearFilter,
-	int scaleFactor,
+	float scaleFactor,  // STV_ESCALA_v1: float — llega al uniform float del shader sin truncarse
 	Draw2DPipeline *pipeline, const char *tag) {
 
 	_dbg_assert_(src);
@@ -4298,6 +4896,7 @@ void FramebufferManagerCommon::BlitUsingRaster(
 
 	if (pipeline->info.writeChannel == RASTER_DEPTH) {
 		_dbg_assert_(draw_->GetDeviceCaps().fragmentShaderDepthWriteSupported);
+		StvZNuevaFbo(dest);  // STV_ZVERSION_v1
 	}
 
 	int destW, destH, srcW, srcH;
@@ -4321,7 +4920,24 @@ void FramebufferManagerCommon::BlitUsingRaster(
 
 	Draw::Viewport viewport{ 0.0f, 0.0f, (float)dest->Width(), (float)dest->Height(), 0.0f, 1.0f };
 	draw_->SetViewport(viewport);
-	draw_->SetScissorRect(0, 0, (int)dest->Width(), (int)dest->Height());
+	// STV (area): el blit solo toca su rectangulo de destino (Draw2D::Blit lo
+	// mapea en pixeles del destino). Con el scissor a pantalla entera, el area de
+	// render del pase era el framebuffer entero y el tiler cargaba y volcaba todo.
+	static int stvArea = -1;
+	if (stvArea < 0) stvArea = StvPropDef("debug.stv.area", 2);
+	if (stvArea >= 2) {
+		int sx1 = std::max(0, (int)floorf(std::min(destX1, destX2)) - 1), sy1 = std::max(0, (int)floorf(std::min(destY1, destY2)) - 1);
+		int sx2 = std::min(destW, (int)ceilf(std::max(destX1, destX2)) + 1), sy2 = std::min(destH, (int)ceilf(std::max(destY1, destY2)) + 1);
+		if (sx2 > sx1 && sy2 > sy1) draw_->SetScissorRect(sx1, sy1, sx2 - sx1, sy2 - sy1);
+		else draw_->SetScissorRect(0, 0, (int)dest->Width(), (int)dest->Height());
+	} else {
+		draw_->SetScissorRect(0, 0, (int)dest->Width(), (int)dest->Height());
+	}
+	{	// STV: testigo de blits raster (que son, de donde a donde), 1 de cada 120
+		static int n = 0;
+		if (stvArea >= 1 && (++n % 120) == 1)
+			STV_LOG("STVBLIT %s: src %.0f,%.0f-%.0f,%.0f (%dx%d) -> dst %.0f,%.0f-%.0f,%.0f (%dx%d) canal=%d", tag ? tag : "BlitUsingRaster", srcX1, srcY1, srcX2, srcY2, srcW, srcH, destX1, destY1, destX2, destY2, destW, destH, (int)pipeline->info.writeChannel);
+	}
 
 	draw2D_.Blit(pipeline, srcX1, srcY1, srcX2, srcY2, destX1, destY1, destX2, destY2, (float)srcW, (float)srcH, (float)destW, (float)destH, linearFilter, scaleFactor);
 

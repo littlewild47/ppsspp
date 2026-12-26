@@ -13,6 +13,7 @@
 #include "Common/GPU/Shader.h"
 #include "Common/GPU/MiscTypes.h"
 #include "Common/GPU/Vulkan/VulkanContext.h"
+#include "Common/GPU/ShaderTranslation.h"  // STV_PSPCOLOR_F16_v1
 #include "Common/GPU/Vulkan/VulkanDebug.h"
 #include "Common/GPU/Vulkan/FixedSPIRVCache.h"
 #include "Common/StringUtils.h"
@@ -569,6 +570,24 @@ VkResult VulkanContext::GetDeviceExtensionList(std::vector<VkExtensionProperties
 		extensions->resize(device_extension_count);
 		res = vkEnumerateDeviceExtensionProperties(physical_devices_[physical_device_], nullptr, &device_extension_count, extensions->data());
 	} while (res == VK_INCOMPLETE);
+
+	// STV: volcar la lista COMPLETA de extensiones del dispositivo.
+	//
+	// Existe porque encontrar una cadena dentro de libGLES_mali.so NO prueba que
+	// el driver exponga esa extension: el binario puede traer codigo muerto o
+	// soporte para otras GPU de la familia. La unica prueba es preguntarle al
+	// driver en caliente, y este era el unico punto del codigo que ya tiene la
+	// lista en la mano y no la imprimia.
+	//
+	// Lo que se busca: VK_KHR_fragment_shading_rate (sombrear a 1/2 o 1/4 de
+	// tasa POR DRAW, que es "bajar la resolucion solo de los efectos" sin tocar
+	// el framebuffer) y VK_EXT_fragment_density_map.
+	if (res == VK_SUCCESS) {
+		for (const auto &e : *extensions) {
+			INFO_LOG(Log::G3D, "STVEXT: %s (v%u)", e.extensionName, e.specVersion);
+		}
+		INFO_LOG(Log::G3D, "STVEXT: total %d extensiones de dispositivo", (int)extensions->size());
+	}
 	return res;
 }
 
@@ -761,6 +780,8 @@ VkResult VulkanContext::CreateDevice(int physical_device, const std::vector<cons
 	extensionsLookup_.KHR_multiview = EnableDeviceExtension(VK_KHR_MULTIVIEW_EXTENSION_NAME, VK_API_VERSION_1_1);
 
 	extensionsLookup_.EXT_scalar_block_layout = EnableDeviceExtension(VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME, VK_API_VERSION_1_2);
+	// STV_PSPCOLOR_F16_v1: aritmetica de 16 bits en los post-shaders (float16_t). Nucleo desde 1.2.
+	extensionsLookup_.KHR_shader_float16_int8 = EnableDeviceExtension(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME, VK_API_VERSION_1_2);
 
 	if (EnableDeviceExtension(VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME, VK_API_VERSION_1_1)) {
 		extensionsLookup_.KHR_get_memory_requirements2 = true;
@@ -774,6 +795,7 @@ VkResult VulkanContext::CreateDevice(int physical_device, const std::vector<cons
 	extensionsLookup_.EXT_shader_stencil_export = EnableDeviceExtension(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME, 0);
 	extensionsLookup_.EXT_fragment_shader_interlock = EnableDeviceExtension(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME, 0);
 	extensionsLookup_.ARM_rasterization_order_attachment_access = EnableDeviceExtension(VK_ARM_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME, 0);
+	extensionsLookup_.EXT_image_compression_control = EnableDeviceExtension(VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME, 0);   // STV: para preguntar si los render targets tienen AFBC
 
 #if !PPSSPP_PLATFORM(MAC) && !PPSSPP_PLATFORM(IOS)
 	extensionsLookup_.GOOGLE_display_timing = EnableDeviceExtension(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME, 0);
@@ -808,6 +830,7 @@ VkResult VulkanContext::CreateDevice(int physical_device, const std::vector<cons
 		VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR presentModeFifoProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_MODE_FIFO_LATEST_READY_FEATURES_KHR};
 		VkPhysicalDeviceScalarBlockLayoutFeatures scalarBlockLayoutFeatures = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES};
 		VkPhysicalDevicePortabilitySubsetFeaturesKHR portabilitySubsetFeatures{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR };
+		VkPhysicalDeviceShaderFloat16Int8Features float16Int8Features{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES };  // STV_PSPCOLOR_F16_v1
 
 		ChainStruct(features2, &multiViewFeatures);
 		if (extensionsLookup_.KHR_present_wait) {
@@ -828,11 +851,17 @@ VkResult VulkanContext::CreateDevice(int physical_device, const std::vector<cons
 		if (extensionsLookup_.KHR_portability_subset) {
 			ChainStruct(features2, &portabilitySubsetFeatures);
 		}
+		if (extensionsLookup_.KHR_shader_float16_int8) {
+			ChainStruct(features2, &float16Int8Features);
+		}
 		vkGetPhysicalDeviceFeatures2(physical_devices_[physical_device_], &features2);
 		deviceFeatures_.available.standard = features2.features;
 		deviceFeatures_.available.multiview = multiViewFeatures;
 		if (extensionsLookup_.EXT_scalar_block_layout) {
 			deviceFeatures_.available.scalarBlockLayout = scalarBlockLayoutFeatures;
+		}
+		if (extensionsLookup_.KHR_shader_float16_int8) {
+			deviceFeatures_.available.float16Int8 = float16Int8Features;
 		}
 		if (extensionsLookup_.KHR_present_wait) {
 			deviceFeatures_.available.presentWait = presentWaitFeatures;
@@ -917,6 +946,12 @@ VkResult VulkanContext::CreateDevice(int physical_device, const std::vector<cons
 
 	// deviceFeatures_.enabled.multiview.multiviewGeometryShader = deviceFeatures_.available.multiview.multiviewGeometryShader;
 
+	// STV_PSPCOLOR_F16_v1: solo shaderFloat16 (aritmetica), sin int8.
+	deviceFeatures_.enabled.float16Int8 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES };
+	if (extensionsLookup_.KHR_shader_float16_int8) {
+		deviceFeatures_.enabled.float16Int8.shaderFloat16 = deviceFeatures_.available.float16Int8.shaderFloat16;
+	}
+
 	VkPhysicalDeviceFeatures2 features2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
 
 	VkDeviceCreateInfo device_info{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
@@ -949,9 +984,15 @@ VkResult VulkanContext::CreateDevice(int physical_device, const std::vector<cons
 		if (extensionsLookup_.KHR_portability_subset) {
 			ChainStruct(features2, &deviceFeatures_.enabled.portabilitySubset);
 		}
+		if (extensionsLookup_.KHR_shader_float16_int8) {
+			ChainStruct(features2, &deviceFeatures_.enabled.float16Int8);
+		}
 	} else {
 		device_info.pEnabledFeatures = &deviceFeatures_.enabled.standard;
+		deviceFeatures_.enabled.float16Int8.shaderFloat16 = VK_FALSE;
 	}
+	// STV_PSPCOLOR_F16_v1: el traductor de post-shaders define STV_F16 solo si quedo habilitado.
+	StvPostShaderF16(deviceFeatures_.enabled.float16Int8.shaderFloat16 == VK_TRUE);
 
 	VkResult res = vkCreateDevice(physical_devices_[physical_device_], &device_info, nullptr, &device_);
 	if (res != VK_SUCCESS) {
@@ -974,11 +1015,12 @@ VkResult VulkanContext::CreateDevice(int physical_device, const std::vector<cons
 	allocatorInfo.physicalDevice = physical_devices_[physical_device_];
 	allocatorInfo.device = device_;
 	allocatorInfo.instance = instance_;
-#if PPSSPP_ARCH(32BIT)
-	// Mapping an allocation maps its whole memory block. With VMA's default 256 MB blocks, that often
-	// fails in a fragmented 32-bit address space.
-	allocatorInfo.preferredLargeHeapBlockSize = 32 * 1024 * 1024;
-#endif
+	// STV_VMA_BLOQUES_v1: bloques de 16 MiB en vez del default (256 MiB, o
+	// heap/8 = 102 MB en este Mali; ver ext/vma/vk_mem_alloc.cpp). La holgura
+	// maxima por tipo de memoria pasa de ~100 MB a ~16 (VMA conserva a lo sumo
+	// UN bloque vacio por tipo y destruye el resto). Costo: mas
+	// vkAllocateMemory al crecer; en Mali es barato y se mide con el banco.
+	allocatorInfo.preferredLargeHeapBlockSize = 16ull * 1024 * 1024;
 	VkResult result = vmaCreateAllocator(&allocatorInfo, &allocator_);
 	_assert_(result == VK_SUCCESS);
 	_assert_(allocator_ != VK_NULL_HANDLE);

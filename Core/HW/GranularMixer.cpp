@@ -11,6 +11,7 @@
 
 #include "Common/CommonTypes.h"
 #include "Common/Log.h"
+#include "Common/TimeUtil.h"
 #include "Common/Math/math_util.h"
 #include "Common/Swap.h"
 #include "Core/Config.h"
@@ -295,6 +296,24 @@ void GranularMixer::Dequeue(Granule *granule) {
 			next_tail = head - gap;
 			underruns_++;
 			m_queue_looping.store(true, std::memory_order_relaxed);
+			// STV F10b (2026-08-29): RASTRO CON MARCA DE TIEMPO.
+			// El underrun no dejaba NINGUN rastro: el unico testigo era un
+			// contador que solo se veia en un overlay diminuto, imposible de
+			// leer jugando. Sin marca de tiempo tampoco se podia correlacionar
+			// el corte con la frecuencia del CPU, que es lo que decide si subir
+			// el reloj sirve o es placebo.
+			// Corre en el hilo del callback de audio, asi que va con limite de
+			// tasa: como mucho una linea cada 500 ms. El gap re-reproducido son
+			// gap*128 muestras, o sea la duracion exacta del bucle audible.
+			{
+				const double ahora = time_now_d();
+				if (ahora - lastUnderrunLog_ >= 0.5) {
+					WARN_LOG(Log::Audio, "STVAUDIO: underrun #%d (cola %u gran, objetivo %u, bucle %.1f ms)",
+						underruns_, granule_queue_size, m_granule_queue_size.load(std::memory_order_relaxed),
+						gap * 128 * 1000.0f / 44100.0f);
+					lastUnderrunLog_ = ahora;
+				}
+			}
 		} else {
 			// Send a zero granule.
 			std::fill(granule->begin(), granule->end(), StereoPair{ 0.0f, 0.0f });
@@ -305,6 +324,30 @@ void GranularMixer::Dequeue(Granule *granule) {
 
 	*granule = m_queue[tail & GRANULE_QUEUE_MASK];
 	m_queue_tail.store(next_tail, std::memory_order_release);
+}
+
+// STV F10b (2026-08-28): descarta el audio en vuelo.
+// POR QUE: System_AudioClear() solo llamaba a g_resampler.Clear(), asi que el
+// mixer granular conservaba sus colas. __AudioDoState lo invoca al LEER un
+// savestate y __AudioInit al arrancar un juego, de modo que hasta ~61 ms del
+// audio anterior (21 granulos x 128 muestras con el dimensionado de esta
+// consola) se reproducian DESPUES de la carga, sobre la escena nueva. Ademas
+// contaminaba el banco de pruebas, cuyas corridas arrancan cargando un
+// savestate: el primer instante de cada medicion traia audio del estado previo.
+// Se dejan los contadores acumulados (underruns_/overruns_) a proposito: son
+// telemetria de la sesion, no estado de reproduccion.
+void GranularMixer::Clear() {
+	m_queue_head.store(0, std::memory_order_relaxed);
+	m_queue_tail.store(0, std::memory_order_relaxed);
+	m_queue_looping.store(false, std::memory_order_relaxed);
+	m_next_buffer_index = 0;
+	m_current_index = 0;
+	m_fade_volume = 1.0f;
+	m_next_buffer = Granule{};
+	m_front = Granule{};
+	m_back = Granule{};
+	queuedGranulesMin_ = 10000;
+	queuedGranulesMax_ = 0;
 }
 
 void GranularMixer::GetStats(GranularStats *stats) {

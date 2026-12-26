@@ -65,6 +65,7 @@ using namespace std::placeholders;
 #include "GPU/Common/PresentationCommon.h"
 #include "GPU/GPUState.h"
 #include "GPU/GPUCommon.h"
+#include "GPU/Common/StvGeThread.h"  // STV_GE_THREAD_v1
 #include "Core/MIPS/MIPS.h"
 #include "Core/HLE/sceCtrl.h"
 #include "Core/HLE/sceKernelThread.h"
@@ -2143,6 +2144,10 @@ ScreenRenderFlags EmuScreen::RunEmulation(bool skipBufferEffects) {
 		}
 
 		if (gpu) {
+			// STV_GE_THREAD_v1: candado sobre la cadena BeginHostFrame entera
+			// (la subclase agrega trabajo despues de la base), por si el
+			// worker sigue masticando la cola del cuadro anterior.
+			stvge::CandadoGe candadoGe(stvmed::R_CAND_BEGINHOST);  // STV_MEDIDOR_ESPERAS_v1
 			gpu->BeginHostFrame(displayLayoutConfig);
 		}
 
@@ -2209,6 +2214,24 @@ ScreenRenderFlags EmuScreen::RunEmulation(bool skipBufferEffects) {
 		}
 
 		if (gpu) {
+			// STV_GE_THREAD_v1 (fix del crash de arranque): BARRERA, no solo
+			// candado. De aca hasta el proximo PSP_RunLoopWhileState el
+			// EmuThread emite draws de UI y ejecuta Finish()/Present()/
+			// BeginFrame() del render manager, que recorren y mueven steps_ y
+			// anulan curRenderStep_ SIN candado (el VRM es single-producer por
+			// diseño). El CandadoGe solo esperaba una pasada EN CURSO: una
+			// orden pendiente arrancaba DESPUES de soltar g_mu y el worker
+			// quedaba emitiendo draws en paralelo con Finish() — la carrera de
+			// los tombstones de los primeros 4-13 s (pipelines frios = pasadas
+			// largas que cruzan la frontera de cuadro; firma Flush/0x10 =
+			// curRenderStep_ nullptr, firma PerformRenderPass = steps_ movidos
+			// bajo un append). La Barrera espera worker idle + ordenes
+			// pendientes y drena; como todos los posteos de RUN nacen en este
+			// mismo hilo dentro del run loop, despues de esta linea no puede
+			// aparecer trabajo nuevo hasta el proximo cuadro. Precedente de
+			// Barrera en este contexto: SaveState::Process (SaveState.cpp).
+			stvge::Barrera(stvmed::R_BARRERA_CUADRO);  // STV_MEDIDOR_ESPERAS_v1: LA espera de frontera
+			stvge::CandadoGe candadoGe(stvmed::R_CAND_ENDHOST);
 			// Run post processing and other passes.
 			gpu->PrepareCopyDisplayToOutput(displayLayoutConfig);
 			gpu->EndHostFrame();

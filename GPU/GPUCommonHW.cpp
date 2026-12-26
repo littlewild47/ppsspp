@@ -1,3 +1,6 @@
+#include <vector>
+#include <cmath>
+#include "Common/StvProp.h"
 #include "Common/Profiler/Profiler.h"
 
 #include "Common/GPU/thin3d.h"
@@ -11,6 +14,7 @@
 
 #include "GPU/GPUCommonHW.h"
 #include "GPU/Common/SplineCommon.h"
+#include "GPU/Common/StvGeThread.h"  // STV_GE_THREAD_v1
 #include "GPU/Common/DrawEngineCommon.h"
 #include "GPU/Common/TextureCacheCommon.h"
 #include "GPU/Common/FramebufferManagerCommon.h"
@@ -485,6 +489,8 @@ void GPUCommonHW::UpdateCmdInfo() {
 }
 
 void GPUCommonHW::SetDisplayFramebuffer(u32 framebuf, u32 stride, GEBufferFormat format) {
+	// STV_GE_THREAD_v1: entrada del vblank (sceDisplay) a territorio GPU.
+	stvge::CandadoGe candadoGe(stvmed::R_CAND_DISPLAY);
 	framebufferManager_->SetDisplayFramebuffer(framebuf, stride, format);
 	NotifyDisplay(framebuf, stride, format);
 }
@@ -504,6 +510,9 @@ void GPUCommonHW::PreExecuteOp(u32 op, u32 diff) {
 }
 
 void GPUCommonHW::PrepareCopyDisplayToOutput(const DisplayLayoutConfig &config) {
+	// STV_GE_THREAD_v1: el present emite draws; un solo emisor a la vez
+	// (invariante 6) — serializado contra la pasada del worker.
+	stvge::CandadoGe candadoGe(stvmed::R_CAND_DISPLAY);
 	drawEngineCommon_->FlushQueuedDepth();
 	// Flush anything left over.
 	drawEngineCommon_->Flush();
@@ -513,6 +522,7 @@ void GPUCommonHW::PrepareCopyDisplayToOutput(const DisplayLayoutConfig &config) 
 }
 
 void GPUCommonHW::CopyDisplayToOutput(const DisplayLayoutConfig &config) {
+	stvge::CandadoGe candadoGe(stvmed::R_CAND_DISPLAY);  // STV_GE_THREAD_v1
 	framebufferManager_->CopyDisplayToOutput(config);
 	curFramebufferDirty_ = false;
 }
@@ -772,9 +782,23 @@ void GPUCommonHW::CheckDepthUsage(VirtualFramebuffer *vfb) {
 			markDepthUsed();
 		}
 	}
+	// STV_ZVERSION_v1 (DESPUES de SetDepthFrameBuffer, que decide la copia con el contenido previo): cada draw que escribe depth (o lo limpia) le da contenido nuevo al depth de vfb.
+	if (vfb && (gstate.isModeClear() ? gstate.isClearModeDepthMask() : (gstate.isDepthTestEnabled() && gstate.isDepthWriteEnabled())))
+		framebufferManager_->StvZNueva(vfb);
 }
 
 void GPUCommonHW::InvalidateCache(u32 addr, int size, GPUInvalidationType type) {
+	// STV_GE_THREAD_v1: sceKernelDcache*/sceIo invalidan la cache de texturas
+	// desde el EmuThread; el worker la recorre en cada SetTexture.
+	//
+	// Este es EL sitio de contencion medido: 56-61 tomas por cuadro y hasta
+	// 8,9 ms de espera acumulada, porque el worker retiene g_mu toda su pasada.
+	// Con la valvula debug.stv.inval encendida, cuando el candado esta tomado
+	// por una pasada la invalidacion se ENCOLA y la aplica el propio worker al
+	// terminar — mismo orden que el camino bloqueante, sin la parada.
+	if (stvge::DiferirInvalidacion(addr, size, (int)type))
+		return;
+	stvge::CandadoGe candadoGe(stvmed::R_CAND_INVALIDATE);
 	if (size > 0)
 		textureCache_->Invalidate(addr, size, type);
 	else
@@ -790,12 +814,14 @@ void GPUCommonHW::InvalidateCache(u32 addr, int size, GPUInvalidationType type) 
 }
 
 bool GPUCommonHW::FramebufferDirty() {
+	stvge::CandadoGe candadoGe(stvmed::R_CAND_FBDIRTY);  // STV_GE_THREAD_v1: el flip consulta y LIMPIA la bandera del vfb
 	if (!framebufferManager_)
 		return true;
 	return framebufferManager_->ConsumeDisplayDirty(false);
 }
 
 bool GPUCommonHW::FramebufferReallyDirty() {
+	stvge::CandadoGe candadoGe(stvmed::R_CAND_FBDIRTY);  // STV_GE_THREAD_v1
 	if (!framebufferManager_)
 		return true;
 	return framebufferManager_->ConsumeDisplayDirty(true);
@@ -826,6 +852,16 @@ void GPUCommonHW::FastRunLoop(DisplayList &list) {
 	const CommandInfo *cmdInfo = cmdInfo_;
 	int dc = downcount;
 	for (; dc > 0; --dc) {
+		// Frontera de comando: `gstate` esta consistente y `list.pc` no se esta
+		// escribiendo. Si EnqueueList esta esperando el candado grueso, se le
+		// cede aca en vez de hacerlo esperar la pasada entera (medido: 5,52 ms
+		// por cuadro, el 85 % de la espera del EmuThread en la ranura 5).
+		// La cadencia va sobre un contador que CRECE y sobrevive a las
+		// llamadas. Usar (dc & 255) fue un error: dc DECRECE desde downcount, y
+		// downcount suele ser menor que 256, asi que la condicion casi nunca se
+		// cumplia y la cesion no se disparo ni una vez (cesCmd=0).
+		if ((++stvge::g_comandosDesdeCesion & 255) == 0)
+			stvge::CederEnComando();
 		// We know that display list PCs have the upper nibble == 0 - no need to mask the pointer
 		const u32 op = *(const u32_le *)(Memory::base + list.pc);
 		const u32 cmd = op >> 24;
@@ -875,6 +911,162 @@ void GPUCommonHW::Execute_VertexTypeSkinning(u32 op, u32 diff) {
 static DrawnBounds ScissorBounds() {
 	return DrawnBounds{ gstate.getScissorX1(), gstate.getScissorY1(), gstate.getScissorX2() + 1, gstate.getScissorY2() + 1 };
 }
+
+
+// ============================================================================
+// STV_VOLSPLIT_v1 (arco Dante's Inferno, 2026-10-01): sombras por volumen mas baratas en Mali.
+//
+// Medido con contadores de hardware (volcado de GE, reloj fijo): los volumenes de sombra de Dante
+// cuestan ~24 ms de GPU por cuadro a 2x, y NO por la operacion de stencil (sin test de depth, sin
+// test de stencil o con ops KEEP cuestan lo mismo) sino por el front-end de fragmentos: carga
+// ~976 mil primitivas x tile por cuadro y rasteriza solo 142 mil. Son triangulos largos y finos
+// (lados extruidos, tapas en abanico) que el tiler jerarquico guarda en cajas gruesas y que el
+// front-end lee en cada tile de la caja aunque no cubran nada.
+//
+// Arreglo EXACTO: partir las aristas largas en tramos de <= L px de render. Cada arista se parte
+// segun SU largo y con interpolacion canonica (desde el extremo lexicograficamente menor), asi los
+// dos triangulos que la comparten generan vertices identicos bit a bit: la malla sigue cerrada,
+// sin uniones en T, con la misma orientacion y la misma area. El stencil resultante es el mismo.
+// Solo para draws que no escriben color ni depth, con stencil, triangulos, posicion float sin
+// indices (la forma de los volumenes). debug.stv.volsplit = L en px de render (defecto 192, 0 apaga).
+// ============================================================================
+namespace {
+struct StvV3 { float x, y, z; };
+static inline bool StvMenor(const StvV3 &a, const StvV3 &b) {
+	if (a.x != b.x) return a.x < b.x;
+	if (a.y != b.y) return a.y < b.y;
+	return a.z < b.z;
+}
+static inline bool StvIgual(const StvV3 &a, const StvV3 &b) { return a.x == b.x && a.y == b.y && a.z == b.z; }
+
+struct StvProyector {
+	float m[16];  // world*view*proj combinada (columna mayor, como el PSP)
+	float xs, ys, xc, yc, ox, oy, esc;
+	void Preparar(float escala) {
+		// clip = P * (V * (W * p)) con matrices 4x3 del PSP en columna mayor.
+		float wv[16];
+		const float *W = gstate.worldMatrix, *V = gstate.viewMatrix, *P = gstate.projMatrix;
+		float w4[16] = { W[0], W[1], W[2], 0, W[3], W[4], W[5], 0, W[6], W[7], W[8], 0, W[9], W[10], W[11], 1 };
+		float v4[16] = { V[0], V[1], V[2], 0, V[3], V[4], V[5], 0, V[6], V[7], V[8], 0, V[9], V[10], V[11], 1 };
+		for (int c = 0; c < 4; c++) for (int r = 0; r < 4; r++) {
+			float acc = 0; for (int k = 0; k < 4; k++) acc += v4[k * 4 + r] * w4[c * 4 + k]; wv[c * 4 + r] = acc; }
+		for (int c = 0; c < 4; c++) for (int r = 0; r < 4; r++) {
+			float acc = 0; for (int k = 0; k < 4; k++) acc += P[k * 4 + r] * wv[c * 4 + k]; m[c * 4 + r] = acc; }
+		xs = gstate.getViewportXScale(); ys = gstate.getViewportYScale();
+		xc = gstate.getViewportXCenter(); yc = gstate.getViewportYCenter();
+		ox = gstate.getOffsetX(); oy = gstate.getOffsetY(); esc = escala;
+	}
+	// Devuelve false si el vertice esta detras de la camara (w muy chico): esa arista no se parte.
+	bool Pantalla(const StvV3 &p, float *sx, float *sy) const {
+		float cx = m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12];
+		float cy = m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13];
+		float cw = m[3] * p.x + m[7] * p.y + m[11] * p.z + m[15];
+		if (!(cw > 1e-4f)) return false;
+		*sx = (xc + xs * cx / cw - ox) * esc; *sy = (yc + ys * cy / cw - oy) * esc;
+		return std::isfinite(*sx) && std::isfinite(*sy);
+	}
+};
+
+// Punto k de n sobre la arista (a,b), calculado SIEMPRE desde el extremo menor: bit a bit igual
+// para los dos triangulos que comparten la arista, la recorran en el sentido que sea.
+// Llena 'out' con los n+1 puntos de a hacia b.
+static inline void StvCadena(const StvV3 &a, const StvV3 &b, int n, StvV3 *out) {
+	out[0] = a; out[n] = b;
+	if (n <= 1) return;
+	const bool aMenor = StvMenor(a, b);
+	const StvV3 &lo = aMenor ? a : b, &hi = aMenor ? b : a;
+	const float dx = hi.x - lo.x, dy = hi.y - lo.y, dz = hi.z - lo.z;
+	const float inv = 1.0f / (float)n;
+	for (int k = 1; k < n; k++) {
+		const int kk = aMenor ? k : n - k;
+		const float t = (float)kk * inv;
+		out[k] = StvV3{ lo.x + dx * t, lo.y + dy * t, lo.z + dz * t };
+	}
+}
+
+static std::vector<StvV3> stvVolBuf;
+static size_t stvVolPos = 0;
+static uint64_t stvVolTriIn = 0, stvVolTriOut = 0;
+constexpr int kStvMaxTramos = 48;
+
+// Genera la lista de triangulos partida en stvVolBuf a partir de 'in'. Devuelve el puntero y la
+// cantidad de vertices, o nullptr si no hay lugar (el llamador usa el original).
+// Costo: 3 proyecciones y 3 raices por triangulo de entrada; cada cadena se calcula una vez.
+static const StvV3 *StvPartirVolumen(const StvV3 *in, int nIn, float L, float escala, int *nOut, bool *hayQueVaciar) {
+	StvProyector pr; pr.Preparar(escala);
+	const size_t CAP = 1u << 19;  // 512 Ki vertices = 6 MB
+	if (stvVolBuf.size() < CAP) stvVolBuf.resize(CAP);
+	// Peor caso por triangulo: 3*kStvMaxTramos triangulos.
+	const size_t peor = (size_t)(nIn / 3) * 3 * kStvMaxTramos * 3;
+	*hayQueVaciar = false;
+	if (peor > CAP) return nullptr;
+	if (stvVolPos + peor > CAP) { *hayQueVaciar = true; stvVolPos = 0; }
+	StvV3 *o = stvVolBuf.data() + stvVolPos;
+	StvV3 *ini = o;
+	const float invL = 1.0f / L;
+	StvV3 c1[kStvMaxTramos + 1], c2[kStvMaxTramos + 1], c3[kStvMaxTramos + 1];
+	for (int t = 0; t + 2 < nIn; t += 3) {
+		const StvV3 v0 = in[t], v1 = in[t + 1], v2 = in[t + 2];
+		stvVolTriIn++;
+		const StvV3 v[3] = { v0, v1, v2 };
+		float sx[3], sy[3];
+		bool ok[3];
+		for (int i = 0; i < 3; i++) ok[i] = pr.Pantalla(v[i], &sx[i], &sy[i]);
+		int n[3];
+		float d2[3];
+		for (int e = 0; e < 3; e++) {
+			const int i = e, j = (e + 1) % 3;
+			if (ok[i] && ok[j]) {
+				// (x_j - x_i)^2 == (x_i - x_j)^2 al bit: el mismo n desde los dos triangulos.
+				const float dx = sx[j] - sx[i], dy = sy[j] - sy[i];
+				d2[e] = dx * dx + dy * dy;
+				int k = (int)ceilf(sqrtf(d2[e]) * invL);
+				n[e] = k < 1 ? 1 : (k > kStvMaxTramos ? kStvMaxTramos : k);
+			} else {
+				d2[e] = 0.0f;
+				n[e] = 1;
+			}
+		}
+		if ((n[0] | n[1] | n[2]) == 1 || StvIgual(v0, v1) || StvIgual(v1, v2) || StvIgual(v2, v0)) {
+			o[0] = v0; o[1] = v1; o[2] = v2; o += 3;
+			continue;
+		}
+		int ec = 0;  // arista mas corta
+		if (d2[1] < d2[ec]) ec = 1;
+		if (d2[2] < d2[ec]) ec = 2;
+		if (n[ec] == 1) {
+			// Base (P,Q) sin partir, apice R: cierre entre las cadenas P->R y Q->R usando TODOS sus
+			// puntos (sin uniones en T) y el triangulo final contra el apice.
+			const StvV3 &P = v[ec], &Q = v[(ec + 1) % 3], &R = v[(ec + 2) % 3];
+			const int n1 = n[(ec + 2) % 3];  // arista R-P
+			const int n2 = n[(ec + 1) % 3];  // arista Q-R
+			StvCadena(P, R, n1, c1);
+			StvCadena(Q, R, n2, c2);
+			int u = 0, w = 0;
+			while (u < n1 - 1 || w < n2 - 1) {
+				const bool avanzaU = (w >= n2 - 1) || (u < n1 - 1 && (u + 1) * n2 <= (w + 1) * n1);
+				o[0] = c1[u]; o[1] = c2[w];
+				if (avanzaU) { o[2] = c1[u + 1]; u++; }
+				else { o[2] = c2[w + 1]; w++; }
+				o += 3;
+			}
+			o[0] = c1[n1 - 1]; o[1] = c2[n2 - 1]; o[2] = R; o += 3;
+		} else {
+			// Las tres largas: abanico desde el centroide con cada arista partida.
+			const StvV3 g{ (v0.x + v1.x + v2.x) * (1.0f / 3.0f), (v0.y + v1.y + v2.y) * (1.0f / 3.0f), (v0.z + v1.z + v2.z) * (1.0f / 3.0f) };
+			StvV3 *cs[3] = { c1, c2, c3 };
+			for (int e = 0; e < 3; e++) StvCadena(v[e], v[(e + 1) % 3], n[e], cs[e]);
+			for (int e = 0; e < 3; e++) {
+				for (int k = 0; k < n[e]; k++) { o[0] = cs[e][k]; o[1] = cs[e][k + 1]; o[2] = g; o += 3; }
+			}
+		}
+	}
+	*nOut = (int)(o - ini);
+	stvVolTriOut += *nOut / 3;
+	stvVolPos += *nOut;
+	return ini;
+}
+}  // namespace
 
 void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 	// This drives all drawing. All other state we just buffer up, then we apply it only
@@ -1072,7 +1264,9 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 	// If the first one in a batch passes, let's assume the whole batch passes.
 	// Cuts down on checking, while not losing that much efficiency.
 	bool onePassed = false;
+	bool stvEnviado = false;
 	if (passCulling && readsFramebufferPerDraw && prim == GE_PRIM_RECTANGLES && count > 2 && !inds) {
+		stvEnviado = true;
 		// Its rectangles can overlap too.
 		const int vertexSize = decoder->VertexSize();
 		for (u32 i = 0; i + 1 < count; i += 2) {
@@ -1082,6 +1276,39 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 			bytesRead += rectBytesRead;
 		}
 		canExtend = false;
+	}
+	// STV_VOLSPLIT_v1: ver el comentario de StvPartirVolumen.
+	bool stvPartido = false;
+	if (!stvEnviado && passCulling && prim == GE_PRIM_TRIANGLES && inds == nullptr && count >= 3 &&
+		(vertexType & 0xFFFFFF) == GE_VTYPE_POS_FLOAT && decoder->VertexSize() == 12 &&
+		gstate.isStencilTestEnabled() && !gstate.isModeClear() && !gstate.isDepthWriteEnabled() &&
+		(gstate.getColorMask() & 0xFFFFFF) == 0xFFFFFF) {
+		static int stvL = -1;
+		if (stvL < 0) stvL = StvPropDef("debug.stv.volsplit", 192);  // 192 px de render: optimo del barrido 128-768 (arco Dante)
+		if (stvL > 0) {
+			float esc = vfb ? vfb->renderScaleFactor : 1.0f;
+			int nNuevo = 0; bool vaciar = false;
+			const StvV3 *nuevo = StvPartirVolumen((const StvV3 *)verts, (int)(count - count % 3), (float)stvL, esc, &nNuevo, &vaciar);
+			if (nuevo && nNuevo >= 3) {
+				if (vaciar) drawEngineCommon_->Flush();  // lo pendiente pudo apuntar al buffer que se reusa
+				int leidos = 0;
+				if (!drawEngineCommon_->SubmitPrim(nuevo, nullptr, prim, nNuevo, decoder, vertTypeID, true, &leidos, flags)) {
+					canExtend = false;
+				}
+				bytesRead = (int)count * decoder->VertexSize();  // el GE avanza por lo que el juego mando
+				stvPartido = true;
+				canExtend = false;
+				onePassed = true;
+				static int stvAviso = 0;
+				if (++stvAviso == 600) {
+					stvAviso = 0;
+					STV_LOG("STVVOLSPLIT L=%d tris %llu -> %llu", stvL, (unsigned long long)stvVolTriIn, (unsigned long long)stvVolTriOut);
+				}
+			}
+		}
+	}
+	if (stvPartido || stvEnviado) {
+		// ya enviado
 	} else if (passCulling) {
 		if (!drawEngineCommon_->SubmitPrim(verts, inds, prim, count, decoder, vertTypeID, true, &bytesRead, flags)) {
 			canExtend = false;
@@ -1099,6 +1326,7 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 	gstate_c.AdvanceVerts(vertexType, count, bytesRead);
 
 	int totalVertCount = count;
+	const bool stvSinExtender = stvPartido;  // STV_VOLSPLIT_v1: no unir PRIMs siguientes a un lote partido
 
 	// PRIMs are often followed by more PRIMs. Save some work and submit them immediately.
 	const u32_le *start = (const u32_le *)Memory::GetPointerUnchecked(currentList->pc + 4);
@@ -1119,7 +1347,7 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 	if (readsFramebufferPerDraw) {
 		drawEngineCommon_->Flush();
 	}
-	if (!useFastRunLoop_ || readsFramebufferPerDraw || tracksSelfTexture)
+	if (!useFastRunLoop_ || readsFramebufferPerDraw || tracksSelfTexture || stvSinExtender)
 		goto bail;  // we're either recording or stepping, or each draw has to go alone (or be tracked).
 
 	while (src < stall) {

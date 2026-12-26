@@ -361,6 +361,11 @@ public:
 	int iFrameSkip;
 	bool bAutoFrameSkip;
 
+	// STV_FPSCAP_v1: techo de cuadros PRESENTADOS (0 = sin techo). No cambia la
+	// velocidad de emulacion: retrasa al hilo que presenta, como ForceMax60FPS.
+	// Solo 60/30/20 son ritmos parejos en un panel de 60 Hz; el resto alterna.
+	int iSTVFpsCap;
+
 	int iWindowX;
 	int iWindowY;
 	int iWindowWidth;  // Windows and other windowed environments
@@ -378,6 +383,22 @@ public:
 	bool bFullScreenMulti;
 	bool bAllowFullScreenExclusive;
 	int iInternalResolution;  // 0 = Auto (native), 1 = 1x (480x272), 2 = 2x, 3 = 3x, 4 = 4x and so on.
+	// STV_ESCALA_v1: escala fraccional por juego (0=off; 125/150/175 anclan
+	// en x2, 225/250/275 anclan en x3). Es PER_GAME: la config por juego de
+	// PPSSPP la resuelve sola (GoW en 150, el resto en 0) sin lanzador
+	// especial. La prop debug.stv.escala la PISA cuando esta seteada (el A/B
+	// del banco manda sobre el ini).
+	int iStvEscala;
+	// STV_FBESCALA_v1: framebuffers auxiliares (por direccion de VRAM) que se renderizan a otra escala,
+	// p. ej. el mapa de sombras de Ghost of Sparta. "04161800,04181800" + escala en centesimas (100 = 1x).
+	std::string sStvFbsReducidos;
+	int iStvFbsEscala;
+	// STV_ZCOMPARTIDO_v1 (por juego): los framebuffers del mismo tamaño que la PSP dibuja con el MISMO depth buffer
+	// comparten una sola imagen de depth (sin copias de depth entre ellos). Prop debug.stv.zcomp (0/1) lo pisa.
+	bool bStvZCompartido;
+	// STV F6: el worker del GE (hilo de display lists en otro nucleo).
+	// PER_GAME; la prop debug.stv.ge la PISA cuando esta seteada (el banco).
+	bool bStvWorkerGE;
 	int iAnisotropyLevel;  // 0 - 5, powers of 2: 0 = 1x = no aniso
 	int iMultiSampleLevel;
 	int bHighQualityDepth;
@@ -548,6 +569,12 @@ public:
 
 	// Controls Visibility
 	bool bShowTouchControls = false;
+	// STV_CONTROLES_v1 (2026-10-08): un solo mapeo para todos los juegos (controls.ini; lo que se cambia dentro
+	// de un juego va al general) y menus de PPSSPP con botones fijos (A acepta, B vuelve), sin depender del mapeo.
+	bool bStvControlesGlobales = true;
+	bool bStvMenuFijo = true;
+	// STV_GRABADORA_v1 (2026-10-18): muestra en el menu de pausa grabar y reproducir una jugada desde la ranura.
+	bool bStvGrabadora = false;
 
 	// Disable diagonals
 	bool bDisableDpadDiagonals;
@@ -917,6 +944,8 @@ private:
 
 	// If not empty, we're using a game-specific config.
 	std::string gameId_;
+	// STV_PERGAME_GUARDA_v2: valor de cada clave PER_GAME al cargar el ini por juego (seccion/clave -> texto).
+	std::map<std::string, std::string> stvFotoJuego_;
 
 	PlayTimeTracker playTimeTracker_;
 

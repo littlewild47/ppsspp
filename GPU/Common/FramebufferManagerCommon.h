@@ -25,6 +25,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>  // STV_ESCALA_v1: floorf del redondeo de escala
 #include <vector>
 #include <unordered_map>
 
@@ -57,6 +58,30 @@ enum {
 	FB_BUFFERED_MODE = 1,
 };
 
+// --- STV_ESCALA_v1: escalas fraccionales de render ---------------------------
+//
+// El factor de escala del render (antes int/u8) pasa a float para admitir
+// x1.25/x1.5/x1.75 (sobre x2) y x2.25/x2.5/x2.75 (sobre x3): God of War esta
+// limitado por fill de GPU y estas escalas intermedias recortan el fill sin
+// caer al entero de abajo. Los valores validos (1.0, 1.25, 1.5, 1.75, 2.0,
+// 2.25, 2.5, 2.75, 3.0...) son todos exactos en binario, asi que las
+// comparaciones == 1.0f y el redondeo de productos son deterministas.
+//
+// StvEscalarDim es EL UNICO redondeo permitido para producto pixel*factor que
+// termina en un entero (tamanos de framebuffer, rects de blits/copias). Regla:
+// mismo redondeo en src y dst de cada blit = sin drift entre iteraciones del
+// feedback (self-texturing) de GoW. Con strides PSP multiplos de 4 y factores
+// N/4 el producto es exacto y el redondeo es identidad; el helper existe por
+// los rects arbitrarios (offsets de dibujo, bounds de vertices).
+//
+// floorf(x + 0.5f) y no (int)(x + 0.5f): el cast trunca hacia cero, y con
+// coordenadas NEGATIVAS (p.ej. -source.xOffset * factor en los CopySource)
+// romperia la identidad para productos exactos ((int)(-24.0 + 0.5) = -23).
+// floorf redondea half-up parejo en todo el rango.
+inline int StvEscalarDim(float v, float factor) {
+	return (int)floorf(v * factor + 0.5f);
+}
+
 namespace Draw {
 	class Framebuffer;
 }
@@ -84,6 +109,11 @@ struct VirtualFramebuffer {
 	GEBufferFormat fb_format;
 
 	Draw::Framebuffer *fbo;
+	// STV_AUTOTEX_ALTERNA_v1: imagen gemela para la autotextura sin copia (se alternan fbo y gemela).
+	// stvGemelaDe = el fbo con el que esta emparejada; si fbo cambio por otro camino, se descarta.
+	Draw::Framebuffer *stvGemela;
+	Draw::Framebuffer *stvGemelaDe;
+	bool stvGemelaLista;
 
 	// width/height: The detected size of the current framebuffer, in original PSP pixels.
 	u16 width;
@@ -110,9 +140,12 @@ struct VirtualFramebuffer {
 	u16 safeHeight;
 
 	// The scale factor at which we are rendering (to achieve higher resolution).
-	u8 renderScaleFactor;
 	// Whether it gets MSAA, if it's on.
 	bool multisampled;
+	// STV_ESCALA_v1: float (era u8) para las escalas fraccionales x1.25/x1.5/x1.75.
+	// Siempre vale 1.0f o el renderScaleFactor_ del manager; no se serializa en
+	// savestates (los vfbs se reconstruyen al cargar).
+	float renderScaleFactor;
 
 	u16 usageFlags;
 
@@ -156,6 +189,9 @@ struct VirtualFramebuffer {
 	// can even be within a frame.
 	int colorBindSeq;
 	int depthBindSeq;
+	// STV_ZVERSION_v1 (arco Colin McRae): version del CONTENIDO del depth (0 = desconocida). Toda escritura de
+	// depth le da una version nueva; una copia de depth le pasa la de la fuente. Misma version = mismo contenido.
+	u32 stvZVer;
 
 	// Set when a texture read made this from another framebuffer in a different format: that one's colorBindSeq
 	// then. While nothing has written to this one since, there's nothing in it to copy back.
@@ -371,6 +407,11 @@ public:
 		}
 	}
 	void SetDepthFrameBuffer(bool isClearingDepth);
+	// STV_ZVERSION_v1: el depth de v cambio (contenido nuevo, distinto de todo otro).
+	void StvZNueva(VirtualFramebuffer *v) { if (v) v->stvZVer = ++stvZVerSig_; }
+	void StvZNuevaFbo(Draw::Framebuffer *fbo) { for (auto v : vfbs_) if (v->fbo == fbo) StvZNueva(v); }
+	// STV_FUSION_LUZ_v1: ver FramebufferManagerCommon.cpp. Llamar justo antes de aplicar la textura del draw.
+	bool StvFusionarLuz(VirtualFramebuffer *tex);
 
 	void RebindFramebuffer(const char *tag);
 	std::vector<const VirtualFramebuffer *> GetFramebufferList() const;
@@ -551,7 +592,7 @@ public:
 		Draw::Framebuffer *src, float srcX1, float srcY1, float srcX2, float srcY2,
 		Draw::Framebuffer *dest, float destX1, float destY1, float destX2, float destY2,
 		bool linearFilter,
-		int scaleFactor,  // usually unused, except for swizzle...
+		float scaleFactor,  // usually unused, except for swizzle... (STV_ESCALA_v1: float — termina en un uniform float del shader, la fraccion no se pierde)
 		Draw2DPipeline *pipeline, const char *tag);
 
 	void ReleasePipelines();
@@ -564,6 +605,7 @@ public:
 		currentFramebufferCopy_ = nullptr;
 		maskCopy_ = nullptr;
 		depthCopy_ = nullptr;
+		stvAlternaPaso_ = nullptr;  // STV_AUTOTEX_ALTERNA_v1: el intercambio vale para un pase
 	}
 	// Binds a copy of the current render target's depth, for gstate_c.shaderDepthEqual. The copy is kept until
 	// DiscardDepthCopy(), which the caller does when a draw may have changed the depth.
@@ -594,6 +636,7 @@ public:
 		}
 	}
 	void CheckMaskCopyStillValid(const VirtualFramebuffer *vfb);
+	void StvSoltarGemela(VirtualFramebuffer *v);
 
 	bool PresentedThisFrame() const;
 	void SetPresentationOutput(const OutputParams *output);
@@ -648,10 +691,11 @@ protected:
 
 	// Returns true if it copied.
 	bool BlitFramebufferDepth(VirtualFramebuffer *src, VirtualFramebuffer *dst, bool allowSizeMismatch = false);
-	void CopyDepthRect(Draw::Framebuffer *src, int srcX, int srcY, Draw::Framebuffer *dst, int dstX, int dstY, int w, int h, int scaleFactor, const char *tag);
+	void CopyDepthRect(Draw::Framebuffer *src, int srcX, int srcY, Draw::Framebuffer *dst, int dstX, int dstY, int w, int h, float scaleFactor, const char *tag);
 	void ShiftDepthForOffsetRendering(VirtualFramebuffer *vfb, int xOffset);
 	void EnsureStencilWritePipeline(bool useExportShader);
 	void DrawStencilWritePasses(GEBufferFormat format, int values, u8 usedBits, bool useExportShader);
+	u32 stvZVerSig_ = 0;  // STV_ZVERSION_v1
 
 	void ResizeFramebufFBO(VirtualFramebuffer *vfb, int w, int h, bool force = false, bool skipCopy = false);
 
@@ -743,9 +787,32 @@ protected:
 	Draw::Framebuffer *depthCopy_ = nullptr;
 	const VirtualFramebuffer *depthCopyVfb_ = nullptr;
 	bool depthWrittenInPass_ = false;
+	VirtualFramebuffer *stvAlternaPaso_ = nullptr;  // STV_AUTOTEX_ALTERNA_v1
 
 	// The range of PSP memory that may contain FBOs.  So we can skip iterating.
 	u32 framebufColorRangeEnd_ = 0;
+
+	// --- STV(aft): cache de la busqueda de NotifyBlockTransferBefore ---
+	// Se ARMA en la unica salida de Before que deja el trabajo para After
+	// (FramebufferManagerCommon.cpp: "NotifyBlockTransferAfter will take care
+	// of the rest"), y se CONSUME una sola vez en After. Vive microsegundos,
+	// dentro de UNA llamada a GPUCommon::DoBlockTransfer, y entre el armado y
+	// el consumo solo corren el memcpy sobre la memoria emulada del PSP y la
+	// invalidacion de la cache de texturas: ninguno de los dos puede tocar
+	// vfbs_. Ver el argumento completo en tools/ppsspp/parches/blq-after.sh.
+	struct StvBusquedaCache {
+		bool armado = false;
+		bool srcBuffer = false;
+		bool dstBuffer = false;
+		size_t nVfbs = 0;
+		u32 dstBasePtr = 0, srcBasePtr = 0;
+		int dstStride = 0, dstX = 0, dstY = 0;
+		int srcStride = 0, srcX = 0, srcY = 0;
+		int width = 0, height = 0, bpp = 0;
+		BlockTransferRect srcRect{};
+		BlockTransferRect dstRect{};
+	};
+	StvBusquedaCache stvBusq_;
 
 	bool useBufferedRendering_ = false;
 	bool postShaderIsUpscalingFilter_ = false;
@@ -764,7 +831,10 @@ protected:
 	float renderHeight_ = 0.0f;
 
 	int msaaLevel_ = 0;
-	int renderScaleFactor_ = 1;
+	// STV_ESCALA_v1: float (era int). Con la escala fraccional activa vale
+	// 1.25f/1.5f/1.75f en lugar del 2 entero de la config; en cualquier otro
+	// caso es la config entera exacta (1.0f, 2.0f, 3.0f...).
+	float renderScaleFactor_ = 1.0f;
 	int pixelWidth_ = 0;
 	int pixelHeight_ = 0;
 	int bloomHack_ = 0;

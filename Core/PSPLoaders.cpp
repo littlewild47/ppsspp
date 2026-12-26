@@ -52,6 +52,7 @@
 
 #include "Core/Config.h"
 #include "Core/ConfigValues.h"
+#include "Core/MIPS/MIPS.h"
 #include "Core/System.h"
 #include "Core/PSPLoaders.h"
 #include "Core/SaveState.h"
@@ -554,6 +555,7 @@ bool Load_PSP_ISO(FileLoader *fileLoader, std::string *error_string) {
 
 	// If there's a game-specific config, load it.
 	g_Config.LoadGameConfig(id);
+	
 
 	System_PostUIMessage(UIMessage::CONFIG_LOADED);
 	INFO_LOG(Log::Loader, "Loading %s...", bootpath.c_str());

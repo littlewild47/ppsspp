@@ -8,6 +8,7 @@
 #include "Common/Profiler/Profiler.h"
 #include "Common/TimeUtil.h"
 #include "Common/VR/PPSSPPVR.h"
+#include "Common/StvProp.h"
 
 using namespace PPSSPP_VK;
 
@@ -299,6 +300,96 @@ void VulkanQueueRunner::PreprocessSteps(std::vector<VKRStep *> &steps) {
 		}
 	}
 
+	// STV (experimento dstore): si ningun paso posterior DE ESTE CUADRO vuelve a
+	// tocar el framebuffer, su depth/stencil no se vuelca (DONT_CARE). Es una
+	// COTA SUPERIOR: el cuadro siguiente puede necesitarlo (si lo carga con
+	// KEEP habra artefactos). Valvula debug.stv.dstore=1; contadores por log.
+	{
+		static int stvDstore = -1;
+		if (stvDstore < 0) { stvDstore = StvPropInt("debug.stv.dstore"); STV_LOG("STVDSTORE: modo=%d", stvDstore); }
+		if (stvDstore == 1) {
+			int podados = 0, conDepth = 0;
+			for (int i = 0; i < (int)steps.size(); i++) {
+				if (steps[i]->stepType != VKRStepType::RENDER || !steps[i]->render.framebuffer) continue;
+				VKRFramebuffer *fb = steps[i]->render.framebuffer;
+				if (!fb->Z().image) continue;
+				conDepth++;
+				bool tocado = false;
+				for (int j = i + 1; j < (int)steps.size() && !tocado; j++) {
+					const VKRStep *s = steps[j];
+					if (s->dependencies.contains(fb)) tocado = true;
+					switch (s->stepType) {
+					case VKRStepType::RENDER: if (s->render.framebuffer == fb) tocado = true; break;
+					case VKRStepType::COPY: case VKRStepType::BLIT: if (s->copy.src == fb || s->copy.dst == fb) tocado = true; break;
+					case VKRStepType::READBACK: if (s->readback.src == fb) tocado = true; break;
+					default: break;
+					}
+				}
+				if (!tocado) { steps[i]->render.depthStore = VKRRenderPassStoreAction::DONT_CARE; steps[i]->render.stencilStore = VKRRenderPassStoreAction::DONT_CARE; podados++; }
+			}
+			static int cad = 0;
+			if (++cad >= 300) { cad = 0; STV_LOG("STVDSTORE: cuadro con %d pases con depth, %d sin volcar", conDepth, podados); }
+		}
+	}
+
+	// STV_DSLOAD_v1 (instrumento, arco GoS 1:1 STV 2026-10-02): techo de NO recargar depth/stencil al
+	// reabrir un framebuffer en el mismo cuadro (la reentrada). En la Mali la recarga de D/S es un
+	// sombreador de precarga que escribe profundidad: pasa por el test tardio a pantalla entera.
+	// debug.stv.dsload=1: depth/stencil KEEP -> DONT_CARE en todo paso que reabre un FB ya dibujado
+	// en este cuadro. ROMPE el test de stencil de esos pasos: solo mide.
+	{
+		static int stvDsl = -1;
+		if (stvDsl < 0) { stvDsl = StvPropInt("debug.stv.dsload"); STV_LOG("STVDSLOAD: modo=%d", stvDsl); }
+		if (stvDsl == 1) {
+			for (int i = 0; i < (int)steps.size(); i++) {
+				if (steps[i]->stepType != VKRStepType::RENDER || !steps[i]->render.framebuffer) continue;
+				if (steps[i]->render.depthLoad != VKRRenderPassLoadAction::KEEP && steps[i]->render.stencilLoad != VKRRenderPassLoadAction::KEEP) continue;
+				bool antes = false;
+				for (int j = 0; j < i && !antes; j++)
+					if (steps[j]->stepType == VKRStepType::RENDER && steps[j]->render.framebuffer == steps[i]->render.framebuffer) antes = true;
+				if (antes) { steps[i]->render.depthLoad = VKRRenderPassLoadAction::DONT_CARE; steps[i]->render.stencilLoad = VKRRenderPassLoadAction::DONT_CARE; }
+			}
+		}
+	}
+
+	// STV (dcload): pases cuyo primer draw es opaco y cubre todo: el color anterior
+	// no hace falta cargarlo. 1 = solo contar, 2 = aplicar (colorLoad DONT_CARE).
+	{
+		static int stvDc = -1;
+		if (stvDc < 0) { stvDc = StvPropInt("debug.stv.dcload"); STV_LOG("STVDCLOAD: modo=%d", stvDc); }
+		// STV_DCLOAD_FIJO_v1: el motor de dibujo marca stvOpacoAplicar (prop debug.stv.dcload=2 o juegos de la lista
+		// StvPrimerOpaco del compat.ini): 1 = el draw escribe tambien el alfa (DONT_CARE exacto), 2 = no escribe el
+		// alfa (CLEAR a 0: valor definido; solo en juegos donde ese alfa es 0 y nadie lo lee distinto).
+		for (int i = 0; i < (int)steps.size(); i++) {
+			VKRStep *st = steps[i];
+			if (st->stepType != VKRStepType::RENDER || !st->render.stvOpacoFull || !st->render.stvOpacoAplicar || st->render.colorLoad != VKRRenderPassLoadAction::KEEP) continue;
+			const VkRect2D &ra = st->render.renderArea; const int *r = st->render.stvOpacoRect;
+			if (!(r[0] <= ra.offset.x && r[1] <= ra.offset.y && r[2] >= ra.offset.x + (int)ra.extent.width && r[3] >= ra.offset.y + (int)ra.extent.height)) continue;
+			if (st->render.stvOpacoAplicar == 1) {
+				st->render.colorLoad = VKRRenderPassLoadAction::DONT_CARE;
+			} else {
+				st->render.colorLoad = VKRRenderPassLoadAction::CLEAR;
+				st->render.clearColor = 0;
+			}
+		}
+		if (stvDc == 1) {
+			static int nCand = 0, nAplic = 0, nPasos = 0, cad = 0;
+			for (int i = 0; i < (int)steps.size(); i++) {
+				if (steps[i]->stepType != VKRStepType::RENDER || !steps[i]->render.framebuffer) continue;
+				nPasos++;
+				if (steps[i]->render.stvOpacoFull) {
+					const VkRect2D &ra = steps[i]->render.renderArea; const int *r = steps[i]->render.stvOpacoRect;
+					bool cubre = r[0] <= ra.offset.x && r[1] <= ra.offset.y && r[2] >= ra.offset.x + (int)ra.extent.width && r[3] >= ra.offset.y + (int)ra.extent.height;
+					if (cubre) {
+						nCand++;
+						if (steps[i]->render.colorLoad != VKRRenderPassLoadAction::KEEP) nAplic++;
+					}
+				}
+			}
+			if (++cad >= 300) { cad = 0; STV_LOG("STVDCLOAD: en 300 cuadros %d pases, %d candidatos, %d aplicados", nPasos, nCand, nAplic); nPasos = nCand = nAplic = 0; }
+		}
+	}
+
 	// Queue hacks.
 	if (hacksEnabled_) {
 		if (hacksEnabled_ & QUEUE_HACK_MGS2_ACID) {
@@ -421,7 +512,26 @@ void VulkanQueueRunner::RunSteps(std::vector<VKRStep *> &steps, int curFrame, Fr
 
 		if (profile && profile->timestampsEnabled && profile->timestampDescriptions.size() + 1 < MAX_TIMESTAMP_QUERIES) {
 			vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profile->queryPool, (uint32_t)profile->timestampDescriptions.size());
-			profile->timestampDescriptions.push_back(StepToString(vulkan_, step));
+			{	// STV: al nombre del pase se le suman loadOp/storeOp (c/d/s: color, depth,
+				// stencil; load 0=KEEP 1=CLEAR 2=DONT_CARE; store 0=STORE 1=DONT_CARE),
+				// lecturas y area, para ver cuanto tile-buffer se vuelca y recarga de mas.
+				std::string d = StepToString(vulkan_, step);
+				if (step.stepType == VKRStepType::RENDER) {
+					char extra[128];
+					snprintf(extra, sizeof(extra), " [c%d/%d d%d/%d s%d/%d zbits=%d reads=%d area=%d,%d %dx%d]",
+						(int)step.render.colorLoad, (int)step.render.colorStore, (int)step.render.depthLoad, (int)step.render.depthStore,
+						(int)step.render.stencilLoad, (int)step.render.stencilStore, (int)step.render.stvDepthBits, step.render.numReads,
+						step.render.renderArea.offset.x, step.render.renderArea.offset.y, step.render.renderArea.extent.width, step.render.renderArea.extent.height);
+					d += extra;
+					if (step.render.stvOpacoFull) { char o[64]; snprintf(o, sizeof(o), " OPACO(%d,%d-%d,%d)", step.render.stvOpacoRect[0], step.render.stvOpacoRect[1], step.render.stvOpacoRect[2], step.render.stvOpacoRect[3]); d += o; }
+					if (step.render.stvPrimero[0]) { d += " 1o:"; d += step.render.stvPrimero; }
+					if (step.dependencies.size()) {   // STV: que framebuffers lee este pase (para saber que fusiones son legales)
+						d += " lee:";
+						for (size_t k = 0; k < step.dependencies.size(); k++) { VKRFramebuffer *df = step.dependencies[k]; d += df ? df->Tag() : "?"; d += ","; }
+					}
+				}
+				profile->timestampDescriptions.push_back(d);
+			}
 		}
 
 		if (labelOpen) {
@@ -951,6 +1061,7 @@ void VulkanQueueRunner::ApplyRenderPassMerge(std::vector<VKRStep *> &steps) {
 		dst->render.numDraws += src->render.numDraws;
 		dst->render.numReads += src->render.numReads;
 		dst->render.pipelineFlags |= src->render.pipelineFlags;
+		dst->render.stvDepthBits |= src->render.stvDepthBits;
 		dst->render.renderPassType = MergeRPTypes(dst->render.renderPassType, src->render.renderPassType);
 	};
 	auto renderHasClear = [](const VKRStep *step) {
@@ -975,6 +1086,11 @@ void VulkanQueueRunner::ApplyRenderPassMerge(std::vector<VKRStep *> &steps) {
 				}
 				switch (steps[j]->stepType) {
 				case VKRStepType::RENDER:
+					// STV_ZCOMPARTIDO_v1: un pase sobre otro framebuffer que comparte el depth de fb lo lee o lo
+					// escribe: mover un pase de fb por encima de el cambiaria el orden de los accesos al depth.
+					// (render.framebuffer es nullptr en los pases al backbuffer.)
+					if (steps[j]->render.framebuffer && steps[j]->render.framebuffer != fb && steps[j]->render.framebuffer->StvZCompartidoCon(fb))
+						goto done_fb;
 					if (steps[j]->render.framebuffer == fb) {
 						// Prevent Unknown's example case from https://github.com/hrydgard/ppsspp/pull/12242
 						if (renderHasClear(steps[j]) || steps[j]->dependencies.contains(touchedFramebuffers)) {
@@ -989,14 +1105,14 @@ void VulkanQueueRunner::ApplyRenderPassMerge(std::vector<VKRStep *> &steps) {
 					}
 					break;
 				case VKRStepType::COPY:
-					if (steps[j]->copy.dst == fb) {
+					if (steps[j]->copy.dst == fb || (steps[j]->copy.dst && steps[j]->copy.dst->StvZCompartidoCon(fb))) {  // STV_ZCOMPARTIDO_v1
 						// Without framebuffer "renaming", we can't merge past a clobbered fb.
 						goto done_fb;
 					}
 					touchedFramebuffers.insert(steps[j]->copy.dst);
 					break;
 				case VKRStepType::BLIT:
-					if (steps[j]->blit.dst == fb) {
+					if (steps[j]->blit.dst == fb || (steps[j]->blit.dst && steps[j]->blit.dst->StvZCompartidoCon(fb))) {  // STV_ZCOMPARTIDO_v1
 						// Without framebuffer "renaming", we can't merge past a clobbered fb.
 						goto done_fb;
 					}
@@ -1151,6 +1267,24 @@ void VulkanQueueRunner::LogReadbackImage(const VKRStep &step) {
 	INFO_LOG(Log::G3D, "%s", StepToString(vulkan_, step).c_str());
 }
 
+// STV (gpudraw): timestamp DESPUES de cada draw, con su tamaño y el pipeline
+// (blend, depth, tag). Con debug.stv.gpuprof=1 y debug.stv.gpudraw=1 el volcado
+// por pase se convierte en volcado por draw: dice cuales de los 155 draws del
+// pase principal se llevan los 12 ms. Cuesta ~1 us por draw en la GPU.
+static void StvTimestampDraw(VkCommandBuffer cmd, QueueProfileContext &profile, VKRGraphicsPipeline *pipe, int count, bool indexed) {
+	static int modo = -1;
+	if (modo < 0) modo = StvPropInt("debug.stv.gpudraw");
+	if (modo < 1 || !profile.enabled || !profile.timestampsEnabled) return;
+	if (profile.timestampDescriptions.size() + 2 >= MAX_TIMESTAMP_QUERIES) return;
+	vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profile.queryPool, (uint32_t)profile.timestampDescriptions.size());
+	char b[160];
+	const char *tag = pipe ? pipe->Tag() : "?";
+	int bl = -1, dt = -1, dw = -1, st = -1;
+	if (pipe && pipe->desc) { bl = pipe->desc->blend0.blendEnable; dt = pipe->desc->dss.depthTestEnable; dw = pipe->desc->dss.depthWriteEnable; st = pipe->desc->dss.stencilTestEnable; }
+	snprintf(b, sizeof(b), "  draw %s%d bl%d z%d/%d st%d %s", indexed ? "i" : "", count, bl, dt, dw, st, tag);
+	profile.timestampDescriptions.push_back(b);
+}
+
 void VulkanQueueRunner::PerformRenderPass(const VKRStep &step, VkCommandBuffer cmd, const int curFrame, QueueProfileContext &profile) {
 	for (size_t i = 0; i < step.preTransitions.size(); i++) {
 		const TransitionRequest &iter = step.preTransitions[i];
@@ -1163,9 +1297,9 @@ void VulkanQueueRunner::PerformRenderPass(const VKRStep &step, VkCommandBuffer c
 				&iter.fb->color,
 				iter.targetLayout
 			);
-		} else if (iter.fb->depth.image != VK_NULL_HANDLE && (iter.aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) && iter.fb->depth.layout != iter.targetLayout) {
+		} else if (iter.fb->Z().image != VK_NULL_HANDLE && (iter.aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) && iter.fb->Z().layout != iter.targetLayout) {
 			recordBarrier_.TransitionDepthStencilImageAuto(
-				&iter.fb->depth,
+				&iter.fb->Z(),
 				iter.targetLayout
 			);
 		}
@@ -1204,9 +1338,9 @@ void VulkanQueueRunner::PerformRenderPass(const VKRStep &step, VkCommandBuffer c
 				VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
 			);
 		}
-		if (step.render.framebuffer->depth.image != VK_NULL_HANDLE && step.render.framebuffer->depth.layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
+		if (step.render.framebuffer->Z().image != VK_NULL_HANDLE && step.render.framebuffer->Z().layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
 			recordBarrier_.TransitionImage(
-				step.render.framebuffer->depth.image,
+				step.render.framebuffer->Z().image,
 				0,
 				1,
 				step.render.framebuffer->numLayers,
@@ -1398,6 +1532,7 @@ void VulkanQueueRunner::PerformRenderPass(const VKRStep &step, VkCommandBuffer c
 				const VkDeviceSize voffsets[2] = { c.drawIndexed.voffset, c.drawIndexed.voffset1 };
 				vkCmdBindVertexBuffers(cmd, 0, c.drawIndexed.vbuffer1 ? 2 : 1, vbuffers, voffsets);
 				vkCmdDrawIndexed(cmd, c.drawIndexed.count, c.drawIndexed.instances, 0, 0, 0);
+				StvTimestampDraw(cmd, profile, lastGraphicsPipeline, c.drawIndexed.count, true);
 			}
 			break;
 
@@ -1413,6 +1548,7 @@ void VulkanQueueRunner::PerformRenderPass(const VKRStep &step, VkCommandBuffer c
 					vkCmdBindVertexBuffers(cmd, 0, c.draw.vbuffer1 ? 2 : 1, vbuffers, voffsets);
 				}
 				vkCmdDraw(cmd, c.draw.count, 1, c.draw.offset, 0);
+				StvTimestampDraw(cmd, profile, lastGraphicsPipeline, c.draw.count, false);
 			}
 			break;
 
@@ -1472,8 +1608,8 @@ void VulkanQueueRunner::PerformRenderPass(const VKRStep &step, VkCommandBuffer c
 		if (step.render.finalColorLayout != fb->color.layout) {
 			recordBarrier_.TransitionColorImageAuto(&fb->color, step.render.finalColorLayout);
 		}
-		if (fb->depth.image && step.render.finalDepthStencilLayout != fb->depth.layout) {
-			recordBarrier_.TransitionDepthStencilImageAuto(&fb->depth, step.render.finalDepthStencilLayout);
+		if (fb->Z().image && step.render.finalDepthStencilLayout != fb->Z().layout) {
+			recordBarrier_.TransitionDepthStencilImageAuto(&fb->Z(), step.render.finalDepthStencilLayout);
 		}
 	}
 }
@@ -1534,8 +1670,8 @@ VKRRenderPass *VulkanQueueRunner::PerformBindFramebufferAsRenderTarget(const VKR
 		}
 
 		// If the render pass doesn't touch depth, we can avoid a layout transition of the depth buffer.
-		if (fb->depth.image && RenderPassTypeHasDepth(step.render.renderPassType)) {
-			recordBarrier_.TransitionDepthStencilImageAuto(&fb->depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+		if (fb->Z().image && RenderPassTypeHasDepth(step.render.renderPassType)) {
+			recordBarrier_.TransitionDepthStencilImageAuto(&fb->Z(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
 		}
 
 		// The transition from the optimal format happens after EndRenderPass, now that we don't
@@ -1610,6 +1746,10 @@ VKRRenderPass *VulkanQueueRunner::PerformBindFramebufferAsRenderTarget(const VKR
 	rp_begin.renderArea = rc;
 	rp_begin.clearValueCount = numClearVals;
 	rp_begin.pClearValues = numClearVals ? clearVal : nullptr;
+	{	// STV: granularidad real del area de render, una sola vez por log
+		static bool stvGranLog = false;
+		if (!stvGranLog) { stvGranLog = true; VkExtent2D g{}; vkGetRenderAreaGranularity(vulkan_->GetDevice(), rp_begin.renderPass, &g); STV_LOG("STVAREA: granularidad del area de render = %ux%u", g.width, g.height); }
+	}
 	vkCmdBeginRenderPass(cmd, &rp_begin, VK_SUBPASS_CONTENTS_INLINE);
 
 	return renderPass;
@@ -1636,15 +1776,15 @@ void VulkanQueueRunner::PerformCopy(const VKRStep &step, VkCommandBuffer cmd) {
 
 	// We can't copy only depth or only stencil unfortunately - or can we?.
 	if (step.copy.aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
-		_dbg_assert_(src->depth.image != VK_NULL_HANDLE);
-		recordBarrier_.TransitionDepthStencilImageAuto(&src->depth, srcTransferLayout);
+		_dbg_assert_(src->Z().image != VK_NULL_HANDLE);
+		recordBarrier_.TransitionDepthStencilImageAuto(&src->Z(), srcTransferLayout);
 		if (src != dst) {
-			if (dst->depth.layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
-				recordBarrier_.TransitionDepthStencilImageAuto(&dst->depth, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+			if (dst->Z().layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+				recordBarrier_.TransitionDepthStencilImageAuto(&dst->Z(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 			} else {
 				// Kingdom Hearts: Subsequent copies twice to the same depth buffer without any other use.
 				// Not super sure how that happens, but we need a barrier to pass sync validation.
-				SetupTransferDstWriteAfterWrite(dst->depth, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, &recordBarrier_);
+				SetupTransferDstWriteAfterWrite(dst->Z(), VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, &recordBarrier_);
 			}
 		}
 	}
@@ -1696,11 +1836,11 @@ void VulkanQueueRunner::PerformCopy(const VKRStep &step, VkCommandBuffer cmd) {
 		}
 	}
 	if (step.copy.aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
-		_dbg_assert_(src->depth.image != VK_NULL_HANDLE);
-		_dbg_assert_(dst->depth.image != VK_NULL_HANDLE);
+		_dbg_assert_(src->Z().image != VK_NULL_HANDLE);
+		_dbg_assert_(dst->Z().image != VK_NULL_HANDLE);
 		copy.srcSubresource.aspectMask = step.copy.aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
 		copy.dstSubresource.aspectMask = step.copy.aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
-		vkCmdCopyImage(cmd, src->depth.image, src->depth.layout, dst->depth.image, dst->depth.layout, 1, &copy);
+		vkCmdCopyImage(cmd, src->Z().image, src->Z().layout, dst->Z().image, dst->Z().layout, 1, &copy);
 
 		if (multisampled) {
 			vkCmdCopyImage(cmd, src->msaaDepth.image, src->msaaDepth.layout, dst->msaaDepth.image, dst->msaaDepth.layout, 1, &copy);
@@ -1800,10 +1940,10 @@ void VulkanQueueRunner::PerformBlit(const VKRStep &step, VkCommandBuffer cmd) {
 
 	// We can't copy only depth or only stencil unfortunately.
 	if (step.blit.aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
-		_assert_(src->depth.image != VK_NULL_HANDLE);
-		_assert_(dst->depth.image != VK_NULL_HANDLE);
-		recordBarrier_.TransitionDepthStencilImageAuto(&src->depth, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-		recordBarrier_.TransitionDepthStencilImageAuto(&dst->depth, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+		_assert_(src->Z().image != VK_NULL_HANDLE);
+		_assert_(dst->Z().image != VK_NULL_HANDLE);
+		recordBarrier_.TransitionDepthStencilImageAuto(&src->Z(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+		recordBarrier_.TransitionDepthStencilImageAuto(&dst->Z(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 	}
 
 	recordBarrier_.Flush(cmd);
@@ -1847,7 +1987,7 @@ void VulkanQueueRunner::PerformBlit(const VKRStep &step, VkCommandBuffer cmd) {
 			blit.srcSubresource.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
 			blit.dstSubresource.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
 		}
-		vkCmdBlitImage(cmd, src->depth.image, src->depth.layout, dst->depth.image, dst->depth.layout, 1, &blit, step.blit.filter);
+		vkCmdBlitImage(cmd, src->Z().image, src->Z().layout, dst->Z().image, dst->Z().layout, 1, &blit, step.blit.filter);
 	}
 }
 
@@ -1908,6 +2048,10 @@ void VulkanQueueRunner::ResizeReadbackBuffer(CachedReadback *readback, VkDeviceS
 }
 
 void VulkanQueueRunner::PerformReadback(const VKRStep &step, VkCommandBuffer cmd, FrameData &frameData) {
+	if (step.readback.src && StvPropInt("debug.stv.afbc") == 1) {   // STV: la imagen no tiene TRANSFER_SRC
+		static int avisos = 0; if (avisos++ < 5) STV_LOG("STVAFBC: readback de framebuffer SALTEADO (%s)", step.tag);
+		return;
+	}
 	VkImage image;
 	VkImageLayout copyLayout;
 	// Special case for backbuffer readbacks.
@@ -1927,7 +2071,7 @@ void VulkanQueueRunner::PerformReadback(const VKRStep &step, VkCommandBuffer cmd
 			srcImage = &step.readback.src->color;
 			recordBarrier_.TransitionColorImageAuto(srcImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 		} else if (step.readback.aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
-			srcImage = &step.readback.src->depth;
+			srcImage = &step.readback.src->Z();
 			recordBarrier_.TransitionDepthStencilImageAuto(srcImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 			_dbg_assert_(srcImage->image != VK_NULL_HANDLE);
 		} else {

@@ -18,6 +18,7 @@
 
 #if defined(__ANDROID__)
 #include <atomic>
+#include "GPU/Common/StvGeThread.h"
 #endif
 
 // X11, sigh.
@@ -151,6 +152,14 @@ public:
 	bool ShouldSplitOverGe() const;
 	// ProcessDLQueue() returned DebugBreak, and the list hasn't been resumed yet.
 	bool IsStoppedAtDebugBreak() const { return resumingFromDebugBreak_; }
+
+	// STV_GE_THREAD_v1: true si alguna facilidad de debug exige ejecutar las listas inline en el EmuThread (SlowRunLoop,
+	// recorder y el dump de cuadro tienen afinidad con ese hilo). Cubre lo mismo que decide useFastRunLoop_ en
+	// ProcessDLQueue, para que una pasada del worker jamas caiga en el interprete lento.
+	bool StvGeExigeInline() const {
+		return dumpThisFrame_ || dumpNextFrame_ || recorder_.IsActive() ||
+			NeedsSlowInterpreter() || breakpoints_.HasBreakpoints() || resumingFromDebugBreak_;
+	}
 
 	virtual uint32_t SetAddrTranslation(uint32_t value);
 	uint32_t GetAddrTranslation();

@@ -32,6 +32,8 @@
 #include "Core/CoreTiming.h"
 #include "Core/Core.h"
 #include "Core/Instance.h"
+#include "GPU/Common/StvGeThread.h"  // STV_GE_THREAD_v1
+#include "Core/Config.h"
 #include "Core/HLE/sceKernelThread.h"
 #include "Core/HLE/__sceAudio.h"
 #include "Core/MIPS/MIPS.h"
@@ -483,6 +485,11 @@ void ForceCheck(MIPSState *mips) {
 
 void Advance(MIPSState *mips) {
 	PROFILE_THIS_SCOPE("advance");
+	// STV_GE_THREAD_v1: drenaje de respaldo del hilo del GE, ANTES de ProcessEvents, para que un evento agendado con
+	// tick ya vencido dispare en esta misma vuelta. Con el worker apagado cuesta un load relaxed.
+	if (stvge::HayTerminaciones())
+		stvge::Drenar();
+
 	int cyclesExecuted = slicelength - mips->downcount;
 	RunOtherCPUs(cyclesExecuted);
 	globalTimer += cyclesExecuted;
@@ -555,6 +562,10 @@ void LogPendingEvents() {
 }
 
 void Idle(MIPSState *mips, int maxIdle) {
+	// STV_GE_OCIO_v1: no adelantar el reloj por encima de una lista que el
+	// hilo del GE todavia esta procesando (ver StvGeThread.cpp, g_ocio).
+	stvge::EsperarAntesDeOcio();
+
 	int cyclesDown = mips->downcount;
 	if (maxIdle != 0 && cyclesDown > maxIdle)
 		cyclesDown = maxIdle;

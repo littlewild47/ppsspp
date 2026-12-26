@@ -32,6 +32,7 @@
 #include "Common/Data/Convert/SmallDataConvert.h"
 #include "Common/GPU/thin3d.h"
 #include "Common/GPU/Vulkan/VulkanRenderManager.h"
+#include "Common/StvProp.h"
 #include "Common/GPU/Vulkan/VulkanContext.h"
 #include "Common/GPU/Vulkan/VulkanImage.h"
 #include "Common/GPU/Vulkan/VulkanMemory.h"
@@ -577,6 +578,14 @@ public:
 	std::vector<std::string> GetLayerList(bool activeOnly) const override;
 
 	uint64_t GetNativeObject(NativeObject obj, void *srcObject) override;
+	// STV_AUTOTEX_ALTERNA_v1
+	bool StvSucioSoportado() const override { return true; }
+	bool StvSucio(Framebuffer *fb, int r[4]) override;
+	void StvSucioLimpiar(Framebuffer *fb) override;
+	bool StvAliasParcial(Framebuffer *src, Framebuffer *dst, int r[4]) override;
+	bool StvZCompartido(Framebuffer *a, Framebuffer *b) override;  // STV_ZCOMPARTIDO_v1
+	bool StvVolverAlPaso(Framebuffer *anterior, Framebuffer *actual) override;  // STV_FUSION_LUZ_v1
+	void StvAliasSincronizado(Framebuffer *src, Framebuffer *dst) override;
 
 	void HandleEvent(Event ev, int width, int height, void *param1, void *param2) override;
 
@@ -1193,9 +1202,17 @@ VKContext::VKContext(VulkanContext *vulkan, bool useRenderThread)
 
 		// Nearly identical to the the Adreno bug, see #13833 (Midnight Club map broken) and other issues.
 		// It has the additional caveat that combining depth writes with NEVER depth tests crashes the driver.
-		// Reported fixed in major version 40, but a Mali-G57 with driver r54 still has it (The Simpsons Game,
-		// OutRun 2006's water, Syphon Filter: Logan's Shadow), as does a G78 with r38.
-		bugs_.Infest(Bugs::NO_DEPTH_CANNOT_DISCARD_STENCIL_MALI);
+		// Reported fixed in major version 40, but upstream (2.0) says a Mali-G57 with driver r54 still has it (The
+		// Simpsons Game, OutRun 2006's water, Syphon Filter: Logan's Shadow), as does a G78 with r38.
+		// STV: el rodeo fuerza gl_FragDepth en los draws afectados y apaga el early-ZS y el Forward Pixel Kill: en
+		// GoW caia en el 100 % de los shaders. Con r40 (esta consola) se omite; debug.stv.malistencil=1 lo repone.
+		const bool maliArregla = (majorVersion >= 40) && !isOldVersion && StvPropInt("debug.stv.malistencil") != 1;
+		INFO_LOG(Log::G3D, "STVBUG: driverVersion=%08x major=%d hashVersion=%d -> workaround stencil %s",
+			deviceProps.driverVersion, majorVersion, (int)isOldVersion,
+			maliArregla ? "OMITIDO (driver >= r40)" : "infestado");
+		if (!maliArregla) {
+			bugs_.Infest(Bugs::NO_DEPTH_CANNOT_DISCARD_STENCIL_MALI);
+		}
 
 		// This started in driver 31 or 32, fixed in 40 - let's add a check once confirmed.
 		if (majorVersion >= 32) {
@@ -2015,12 +2032,16 @@ public:
 	}
 	~VKFramebuffer() {
 		_assert_msg_(buf_, "Null buf_ in VKFramebuffer - double delete?");
+		// STV_REINTERP_PARCIAL_v1: romper la pareja de alias ANTES de encolar el borrado (en este mismo hilo)
+		if (buf_->stvAliasPar) { buf_->stvAliasPar->stvAliasPar = nullptr; buf_->stvAliasPar = nullptr; }
 		buf_->Vulkan()->Delete().QueueCallback([buf = buf_](VulkanContext *vulkan) {
 			delete buf;
 		});
 		buf_ = nullptr;
+		if (stvZDueno_) { stvZDueno_->Release(); stvZDueno_ = nullptr; }  // STV_ZCOMPARTIDO_v1: despues de encolar el borrado propio
 	}
 	VKRFramebuffer *GetFB() const { return buf_; }
+	void StvRetenerZ(Framebuffer *dueno) { dueno->AddRef(); stvZDueno_ = dueno; }  // STV_ZCOMPARTIDO_v1
 	void UpdateTag(const char *newTag) override {
 		buf_->UpdateTag(newTag);
 	}
@@ -2029,6 +2050,7 @@ public:
 	}
 private:
 	VKRFramebuffer *buf_;
+	Framebuffer *stvZDueno_ = nullptr;  // STV_ZCOMPARTIDO_v1: dueño del depth que usamos (referencia)
 };
 
 Framebuffer *VKContext::CreateFramebuffer(const FramebufferDesc &desc) {
@@ -2037,8 +2059,19 @@ Framebuffer *VKContext::CreateFramebuffer(const FramebufferDesc &desc) {
 	_assert_(desc.width > 0);
 	_assert_(desc.height > 0);
 
-	VKRFramebuffer *vkrfb = new VKRFramebuffer(vulkan_, &renderManager_.PostInitBarrier(), desc.width, desc.height, desc.numLayers, desc.multiSampleLevel, desc.z_stencil, desc.tag);
-	return new VKFramebuffer(vkrfb, desc.multiSampleLevel);
+	// STV_ZCOMPARTIDO_v1: con desc.stvZCompartir (mismo tamaño, una capa, sin MSAA) el framebuffer nuevo no crea
+	// depth: usa la imagen del otro, al que retiene con una referencia hasta destruirse.
+	VKFramebuffer *zsrc = (VKFramebuffer *)desc.stvZCompartir;
+	const bool compartir = zsrc && desc.z_stencil && desc.multiSampleLevel == 0 && desc.numLayers == 1 && zsrc->GetFB()->HasDepth() &&
+		zsrc->GetFB()->width == desc.width && zsrc->GetFB()->height == desc.height && zsrc->GetFB()->numLayers == 1 &&
+		zsrc->GetFB()->sampleCount == VK_SAMPLE_COUNT_1_BIT;
+	VKRFramebuffer *vkrfb = new VKRFramebuffer(vulkan_, &renderManager_.PostInitBarrier(), desc.width, desc.height, desc.numLayers, desc.multiSampleLevel, desc.z_stencil && !compartir, desc.tag);
+	VKFramebuffer *fb = new VKFramebuffer(vkrfb, desc.multiSampleLevel);
+	if (compartir) {
+		vkrfb->StvCompartirZ(zsrc->GetFB());
+		fb->StvRetenerZ(zsrc);
+	}
+	return fb;
 }
 
 void VKContext::CopyFramebufferImage(Framebuffer *srcfb, int level, int x, int y, int z, Framebuffer *dstfb, int dstLevel, int dstX, int dstY, int dstZ, int width, int height, int depth, Aspect aspects, const char *tag) {
@@ -2226,6 +2259,48 @@ void VKContext::InvalidateFramebuffer(FBInvalidationStage stage, Aspect aspects)
 	} else if (stage == FB_INVALIDATION_STORE) {
 		renderManager_.SetStoreDontCare(flags);
 	}
+}
+
+bool VKContext::StvSucio(Framebuffer *fb, int r[4]) {
+	VKRFramebuffer *f = fb ? ((VKFramebuffer *)fb)->GetFB() : nullptr;
+	if (!f || !f->stvSucioHay) return false;
+	for (int i = 0; i < 4; i++) r[i] = f->stvSucio[i];
+	return true;
+}
+
+bool VKContext::StvVolverAlPaso(Framebuffer *anterior, Framebuffer *actual) {  // STV_FUSION_LUZ_v1
+	if (!anterior || !actual)
+		return false;
+	return renderManager_.StvVolverAlPaso(((VKFramebuffer *)anterior)->GetFB(), ((VKFramebuffer *)actual)->GetFB());
+}
+
+bool VKContext::StvZCompartido(Framebuffer *a, Framebuffer *b) {  // STV_ZCOMPARTIDO_v1
+	return a && b && ((VKFramebuffer *)a)->GetFB()->StvZCompartidoCon(((VKFramebuffer *)b)->GetFB());
+}
+
+bool VKContext::StvAliasParcial(Framebuffer *src, Framebuffer *dst, int r[4]) {
+	VKRFramebuffer *s = src ? ((VKFramebuffer *)src)->GetFB() : nullptr;
+	VKRFramebuffer *d = dst ? ((VKFramebuffer *)dst)->GetFB() : nullptr;
+	if (!s || !d || s->stvAliasPar != d || d->stvAliasPar != s || d->stvAliasHay) return false;
+	if (!s->stvAliasHay) { r[0] = r[1] = r[2] = r[3] = 0; return true; }
+	for (int i = 0; i < 4; i++) r[i] = s->stvAlias[i];
+	return true;
+}
+
+void VKContext::StvAliasSincronizado(Framebuffer *src, Framebuffer *dst) {
+	VKRFramebuffer *s = src ? ((VKFramebuffer *)src)->GetFB() : nullptr;
+	VKRFramebuffer *d = dst ? ((VKFramebuffer *)dst)->GetFB() : nullptr;
+	if (!s || !d) return;
+	// cualquier pareja anterior de cualquiera de los dos queda rota
+	if (s->stvAliasPar && s->stvAliasPar != d) s->stvAliasPar->stvAliasPar = nullptr;
+	if (d->stvAliasPar && d->stvAliasPar != s) d->stvAliasPar->stvAliasPar = nullptr;
+	s->stvAliasPar = d; d->stvAliasPar = s;
+	s->stvAliasHay = false; d->stvAliasHay = false;
+}
+
+void VKContext::StvSucioLimpiar(Framebuffer *fb) {
+	VKRFramebuffer *f = fb ? ((VKFramebuffer *)fb)->GetFB() : nullptr;
+	if (f) f->stvSucioHay = false;
 }
 
 uint64_t VKContext::GetNativeObject(NativeObject obj, void *srcObject) {

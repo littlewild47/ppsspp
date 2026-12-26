@@ -24,6 +24,9 @@
 // Windows has its own code that bypasses the framework entirely.
 
 #include "ppsspp_config.h"
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
 #include "ext/rcheevos/include/rc_client.h"
 
@@ -134,6 +137,8 @@
 #include "Core/TiltEventProcessor.h"
 
 #include "GPU/GPUCommon.h"
+#include "GPU/Common/StvGeThread.h"  // STV_GE_THREAD_v1
+#include "Common/StvMedidor.h"  // STV_MEDIDOR_ESPERAS_v1
 #include "GPU/Common/PresentationCommon.h"
 #include "UI/ImDebugger/ImDebugger.h"
 #include "UI/AudioCommon.h"
@@ -1212,6 +1217,10 @@ bool NativeInitGraphics(GraphicsContext *graphicsContext) {
 	if (gpu) {
 		PSP_CoreParameter().pixelWidth = g_display.pixel_xres;
 		PSP_CoreParameter().pixelHeight = g_display.pixel_yres;
+		// STV_GE_THREAD_v1: formalidad simetrica al DeviceLost — el worker no
+		// puede tener pasada en vuelo con los graficos caidos, pero si la
+		// hubiera, restaurar el contexto abajo suyo seria fatal.
+		stvge::EsperarIdle();
 		gpu->DeviceRestore(g_draw);
 	}
 
@@ -1297,6 +1306,9 @@ void NativeShutdownGraphics(GraphicsContext *graphicsContext) {
 	SetOutputsLive(false);
 	g_iconCache.ClearTextures();
 
+	// STV_GE_THREAD_v1: puede quedar una pasada del worker en vuelo; DeviceLost desarmaria el draw context abajo suyo.
+	// Solo espera idle, no drena: el drenaje toca CoreTiming y eso es exclusivo del EmuThread.
+	stvge::EsperarIdle();
 	if (gpu) {
 		gpu->DeviceLost();
 	}
@@ -1364,6 +1376,9 @@ void NativeFrame(GraphicsContext *graphicsContext) {
 			return;
 		}
 	}
+
+	// STV_MEDIDOR_ESPERAS_v1: el unico punto por cuadro. Va antes de BeginFrame, que es una de las esperas a medir.
+	stvmed::Cuadro();
 
 	double startTime = time_now_d();
 
@@ -1447,6 +1462,14 @@ void NativeFrame(GraphicsContext *graphicsContext) {
 	Draw::DebugFlags debugFlags = Draw::DebugFlags::NONE;
 	if ((DebugOverlay)g_Config.iDebugOverlay == DebugOverlay::GPU_PROFILE)
 		debugFlags |= Draw::DebugFlags::PROFILE_TIMESTAMPS;
+#ifdef __ANDROID__
+	{	// STV: perfil de GPU por pase (timestamps Vulkan) volcado a logcat por prop,
+		// sin pasar por el menu de desarrollo. La prop se relee cada cuadro (~1 us).
+		char v[PROP_VALUE_MAX] = {0};
+		if (__system_property_get("debug.stv.gpuprof", v) > 0 && v[0] == '1')
+			debugFlags |= Draw::DebugFlags::PROFILE_TIMESTAMPS;
+	}
+#endif
 	if (g_Config.bGpuLogProfiler)
 		debugFlags |= Draw::DebugFlags::PROFILE_SCOPES;
 	g_draw->BeginFrame(debugFlags);
@@ -1601,7 +1624,10 @@ void NativeFrame(GraphicsContext *graphicsContext) {
 
 	// This, between EndFrame and Present, is where we should actually wait to do present time management.
 	// There might not be a meaningful distinction here for all backends..
-	g_frameTiming.PostSubmit();
+	{
+		stvmed::Cronometro c(stvmed::R_POSTSUBMIT);  // STV: throttle DELIBERADO (no es serializacion)
+		g_frameTiming.PostSubmit();
+	}
 
 	if (renderCounter < 10 && ++renderCounter == 10) {
 		// We're rendering fine, clear out failure info.
@@ -1698,6 +1724,13 @@ bool HandleGlobalMessage(UIMessage message, const std::string &value) {
 		CreateSysDirectories();
 		// We must have failed to load the config before, so load it now to avoid overwriting the old config
 		// with a freshly generated one.
+		// STV: aca el permiso viene pre-otorgado, asi que este mensaje llega en cada arranque y, en los boots por
+		// intent, despues de LoadGameConfig: la recarga pisaba la config por juego con la global.
+		const BootState stvBootState = PSP_GetBootState();
+		if (g_Config.IsGameSpecific() || stvBootState == BootState::Booting || stvBootState == BootState::Complete) {
+			INFO_LOG(Log::IO, "Skipping config reload after storage permission grant: boot in progress or game config active.");
+			return true;
+		}
 		INFO_LOG(Log::IO, "Reloading config after storage permission grant.");
 		ReloadConfigInPlace();
 		return true;

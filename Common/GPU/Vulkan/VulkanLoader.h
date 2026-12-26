@@ -110,6 +110,7 @@ extern PFN_vkDestroyBufferView vkDestroyBufferView;
 extern PFN_vkCreateImage vkCreateImage;
 extern PFN_vkDestroyImage vkDestroyImage;
 extern PFN_vkGetImageSubresourceLayout vkGetImageSubresourceLayout;
+extern PFN_vkGetImageSubresourceLayout2EXT vkGetImageSubresourceLayout2EXT;   // STV: consulta de compresion (AFBC)
 extern PFN_vkCreateImageView vkCreateImageView;
 extern PFN_vkDestroyImageView vkDestroyImageView;
 extern PFN_vkCreateShaderModule vkCreateShaderModule;
@@ -268,6 +269,7 @@ struct VulkanExtensions {
 	bool EXT_shader_stencil_export;
 	bool EXT_swapchain_colorspace;
 	bool ARM_rasterization_order_attachment_access;
+	bool EXT_image_compression_control = false;   // STV
 	bool EXT_fragment_shader_interlock;
 	bool KHR_present_id;  // Should probably check the feature flags instead.
 	bool KHR_present_wait;  // Same
@@ -277,6 +279,7 @@ struct VulkanExtensions {
 	bool KHR_present_mode_fifo_latest_ready;
 	bool EXT_scalar_block_layout;
 	bool EXT_full_screen_exclusive;
+	bool KHR_shader_float16_int8;  // STV_PSPCOLOR_F16_v1
 	// bool EXT_depth_range_unrestricted;  // Allows depth outside [0.0, 1.0] in 32-bit float depth buffers.
 };
 

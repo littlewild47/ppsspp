@@ -1,6 +1,8 @@
+#include <mutex>
 #include "Common/StringUtils.h"
 #include "Common/GPU/Vulkan/VulkanFramebuffer.h"
 #include "Common/GPU/Vulkan/VulkanQueueRunner.h"
+#include "Common/StvProp.h"
 
 static const char * const rpTypeDebugNames[] = {
 	"RENDER",
@@ -63,7 +65,7 @@ VKRFramebuffer::VKRFramebuffer(VulkanContext *vk, VulkanBarrierBatch *barriers, 
 
 	CreateImage(vulkan_, barriers, color, width, height, numLayers, VK_SAMPLE_COUNT_1_BIT, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, true, tag);
 	if (createDepthStencilBuffer) {
-		CreateImage(vulkan_, barriers, depth, width, height, numLayers, VK_SAMPLE_COUNT_1_BIT, vulkan_->GetDeviceInfo().preferredDepthStencilFormat, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, false, tag);
+		CreateImage(vulkan_, barriers, depthPropio, width, height, numLayers, VK_SAMPLE_COUNT_1_BIT, vulkan_->GetDeviceInfo().preferredDepthStencilFormat, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, false, tag);
 	}
 
 	if (_multiSampleLevel > 0) {
@@ -90,10 +92,10 @@ void VKRFramebuffer::UpdateTag(const char *newTag) {
 	snprintf(name, sizeof(name), "fb_color_%s", tag_.c_str());
 	vulkan_->SetDebugName(color.image, VK_OBJECT_TYPE_IMAGE, name);
 	vulkan_->SetDebugName(color.rtView, VK_OBJECT_TYPE_IMAGE_VIEW, name);
-	if (depth.image) {
+	if (depthPropio.image) {
 		snprintf(name, sizeof(name), "fb_depth_%s", tag_.c_str());
-		vulkan_->SetDebugName(depth.image, VK_OBJECT_TYPE_IMAGE, name);
-		vulkan_->SetDebugName(depth.rtView, VK_OBJECT_TYPE_IMAGE_VIEW, name);
+		vulkan_->SetDebugName(depthPropio.image, VK_OBJECT_TYPE_IMAGE, name);
+		vulkan_->SetDebugName(depthPropio.rtView, VK_OBJECT_TYPE_IMAGE_VIEW, name);
 	}
 	for (size_t rpType = 0; rpType < (size_t)RenderPassType::TYPE_COUNT; rpType++) {
 		if (framebuf[rpType]) {
@@ -117,11 +119,11 @@ VkFramebuffer VKRFramebuffer::Get(VKRRenderPass *compatibleRenderPass, RenderPas
 	int attachmentCount = 0;
 	views[attachmentCount++] = color.rtView;  // 2D array texture if multilayered.
 	if (hasDepth) {
-		if (!depth.rtView) {
-			WARN_LOG(Log::G3D, "depth render type to non-depth fb: %p %p fmt=%d (%s %dx%d)", (void *)depth.image, (void *)depth.texAllLayersView, depth.format, tag_.c_str(), width, height);
+		if (!Z().rtView) {
+			WARN_LOG(Log::G3D, "depth render type to non-depth fb: %p %p fmt=%d (%s %dx%d)", (void *)Z().image, (void *)Z().texAllLayersView, Z().format, tag_.c_str(), width, height);
 			// Will probably crash, depending on driver.
 		}
-		views[attachmentCount++] = depth.rtView;
+		views[attachmentCount++] = Z().rtView;
 	}
 	if (rpType & RenderPassType::MULTISAMPLE) {
 		views[attachmentCount++] = msaaColor.rtView;
@@ -149,7 +151,7 @@ VkFramebuffer VKRFramebuffer::Get(VKRRenderPass *compatibleRenderPass, RenderPas
 
 VKRFramebuffer::~VKRFramebuffer() {
 	color.Delete(vulkan_);
-	depth.Delete(vulkan_);
+	depthPropio.Delete(vulkan_);  // STV_ZCOMPARTIDO_v1: solo el propio (el compartido lo borra su dueño)
 	msaaColor.Delete(vulkan_);
 	msaaDepth.Delete(vulkan_);
 
@@ -187,6 +189,28 @@ void VKRFramebuffer::CreateImage(VulkanContext *vulkan, VulkanBarrierBatch *barr
 	} else {
 		ici.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
 	}
+	// STV (experimento AFBC): en Mali, los bits TRANSFER en un render target
+	// pueden desactivar la compresion del framebuffer; sin ellos, toda copia y
+	// blit entre framebuffers va por raster (caps apagadas en thin3d_vulkan) y
+	// los readbacks se saltean. Valvula: debug.stv.afbc=1, leida al crear.
+	{
+		static int stvAfbc = -1;
+		if (stvAfbc < 0) { stvAfbc = StvPropInt("debug.stv.afbc"); STV_LOG("STVAFBC: modo=%d (imagenes de FB %s bits TRANSFER)", stvAfbc, stvAfbc ? "SIN" : "con"); }
+		if (stvAfbc == 1) ici.usage &= ~(VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+	}
+
+	// STV_SINAFBC_v1 (instrumento, arco GoS 1:1 STV 2026-10-02): debug.stv.sinafbc=N crea SIN compresion
+	// (AFBC) los render targets de color de N px de ancho o mas. Pregunta: muestrear un framebuffer
+	// grande con paso de ~5 texels (la bajada del bloom) cuesta por descomprimir superbloques enteros?
+	VkImageCompressionControlEXT stvComp{ VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT };
+	{
+		static int stvSinAfbc = -1;
+		if (stvSinAfbc < 0) { stvSinAfbc = StvPropInt("debug.stv.sinafbc"); STV_LOG("STVSINAFBC: ancho minimo=%d", stvSinAfbc); }
+		if (stvSinAfbc > 0 && color && width >= stvSinAfbc && vulkan->Extensions().EXT_image_compression_control) {
+			stvComp.flags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
+			ici.pNext = &stvComp;
+		}
+	}
 
 	VmaAllocationCreateInfo allocCreateInfo{};
 	allocCreateInfo.usage = VMA_MEMORY_USAGE_GPU_ONLY;
@@ -196,6 +220,21 @@ void VKRFramebuffer::CreateImage(VulkanContext *vulkan, VulkanBarrierBatch *barr
 	_assert_msg_(res == VK_SUCCESS, "vmaCreateImage failed: %s (%dx%d, %d samples, tag: '%s')", VulkanResultToString(res), width, height, (int)sampleCount, tag);
 
 	vulkan->SetDebugName(img.image, VK_OBJECT_TYPE_IMAGE, tag);
+	// STV: ¿este render target quedo con compresion (AFBC)? Lo dice el driver
+	// (VK_EXT_image_compression_control): flags 0 = DEFAULT (comprimido si el
+	// driver pudo), 4 = DISABLED (sin comprimir). Solo imagenes grandes, 1 log c/u.
+	{	static bool diag = false; if (!diag) { diag = true; STV_LOG("STVAFBC diag: fn=%p ext=%d (imagen %dx%d)", (void *)vkGetImageSubresourceLayout2EXT, (int)vulkan->Extensions().EXT_image_compression_control, width, height); } }
+	if (res == VK_SUCCESS && vkGetImageSubresourceLayout2EXT && vulkan->Extensions().EXT_image_compression_control && width >= 256) {
+		static int nLog = 0;
+		if (nLog++ < 40) {
+			VkImageSubresource2EXT sub{ VK_STRUCTURE_TYPE_IMAGE_SUBRESOURCE_2_EXT };
+			sub.imageSubresource.aspectMask = color ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+			VkImageCompressionPropertiesEXT comp{ VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT };
+			VkSubresourceLayout2EXT lay{ VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2_EXT, &comp };
+			vkGetImageSubresourceLayout2EXT(vulkan->GetDevice(), img.image, &sub, &lay);
+			STV_LOG("STVAFBC imagen %s %dx%d fmt=%d %s: compression=%u fixedRate=%u size=%llu", tag ? tag : "?", width, height, (int)format, color ? "color" : "depth", (unsigned)comp.imageCompressionFlags, (unsigned)comp.imageCompressionFixedRateFlags, (unsigned long long)lay.subresourceLayout.size);
+		}
+	}
 
 	VkImageAspectFlags aspects = color ? VK_IMAGE_ASPECT_COLOR_BIT : (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
 

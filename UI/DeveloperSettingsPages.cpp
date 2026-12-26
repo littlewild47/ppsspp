@@ -125,6 +125,8 @@ static void BuildGeneralPage(SettingsPage *page) {
 
 	page->Header();
 	page->Setting(&g_Config.bShowDeveloperMenu);
+	// STV_GRABADORA_v1
+	page->Bool(&g_Config.bStvGrabadora, {I18NCat::DEVELOPER, "Record and replay inputs from the pause menu (STV)"});
 	page->Custom("Debug overlay", [host](UI::ViewGroup *parent) -> UI::View * {
 		AddOverlayList(parent, host->PageScreenManager());
 		return parent->GetViewByIndex(parent->GetNumSubviews() - 1);

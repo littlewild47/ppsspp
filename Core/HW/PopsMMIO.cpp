@@ -27,6 +27,7 @@
 #include "Core/HW/PopsMMIO.h"
 #include "GPU/GPU.h"
 #include "GPU/GPUCommon.h"
+#include "GPU/Common/StvGeThread.h"  // STV_GE_THREAD_v1
 
 namespace PopsMMIO {
 
@@ -66,6 +67,9 @@ public:
 		if (offset != REG_STALL) {
 			return false;
 		}
+		// STV_GE_THREAD_v1: esto corre en el EmuThread y toca la cola del GE.
+		stvge::Barrera();
+		stvge::CandadoGe candadoGe;
 		DisplayList list;
 		if (!gpu || !gpu->GetCurrentDisplayList(list)) {
 			WARN_LOG(Log::G3D, "GE stall register write %08x with no list running", value);

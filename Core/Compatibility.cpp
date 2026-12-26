@@ -123,6 +123,10 @@ void Compatibility::CheckSettings(IniFile &iniFile, const std::string &gameID) {
 	CheckSetting(iniFile, gameID, "ForceUMDDelay", &flags_.ForceUMDDelay);
 	CheckSetting(iniFile, gameID, "ForceMax60FPS", &flags_.ForceMax60FPS);
 	CheckSetting(iniFile, gameID, "GoWFramerateHack60", &flags_.GoWFramerateHack60);
+	CheckSetting(iniFile, gameID, "ClearMeshIgnoresAlpha", &flags_.ClearMeshIgnoresAlpha);
+	CheckSetting(iniFile, gameID, "StvZCompartido", &flags_.StvZCompartido);  // STV_ZCOMPARTIDO_v1
+	CheckSetting(iniFile, gameID, "StvPrimerOpaco", &flags_.StvPrimerOpaco);  // STV_DCLOAD_FIJO_v1
+	CheckSetting(iniFile, gameID, "StvFusionLuz", &flags_.StvFusionLuz);  // STV_FUSION_LUZ_v1
 	CheckSetting(iniFile, gameID, "FramerateHack30", &flags_.FramerateHack30);
 	CheckSetting(iniFile, gameID, "LimitFrameRateTo30", &flags_.LimitFrameRateTo30);
 	CheckSetting(iniFile, gameID, "LimitFrameRateTo30InAdhoc", &flags_.LimitFrameRateTo30InAdhoc);

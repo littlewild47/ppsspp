@@ -26,6 +26,7 @@
 #include "Common/UI/View.h"
 #include "Core/Config.h"
 #include "Core/ConfigValues.h"
+#include "Core/KeyMap.h"
 #include "UI/ControlMappingScreen.h"
 #include "UI/GameSettingsScreen.h"
 #include "UI/SettingsPage.h"
@@ -45,6 +46,11 @@ void BuildControlsSettings(SettingsPage *page) {
 	});
 	page->Choice("Calibrate analog stick").OpensScreen().OnClick([host](UI::EventParams &e) {
 		host->PageScreenManager()->push(new AnalogCalibrationScreen(host->PageGamePath()));
+	});
+	// STV_CONTROLES_v1
+	page->Bool(&g_Config.bStvControlesGlobales, "One mapping for all games (STV)");
+	page->Bool(&g_Config.bStvMenuFijo, "Menus: A accepts, B goes back (STV)").OnClick([](UI::EventParams &) {
+		KeyMap::UpdateNativeMenuKeys();
 	});
 
 #if (PPSSPP_PLATFORM(WINDOWS) && !PPSSPP_PLATFORM(UWP)) || (PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID))

@@ -1,3 +1,4 @@
+#include "Common/StvMedidor.h"
 #include "ppsspp_config.h"
 
 #include <algorithm>  // std::remove
@@ -33,6 +34,9 @@
 #include "Core/MemMapHelpers.h"
 #include "GPU/Common/DrawEngineCommon.h"
 #include "GPU/Common/FramebufferManagerCommon.h"
+#include <optional>
+
+#include "GPU/Common/StvGeThread.h"  // STV_GE_THREAD_v1
 #include "GPU/Common/TextureCacheCommon.h"
 #include "GPU/Common/SoftwareTransformCommon.h"
 #include "GPU/Debugger/Debugger.h"
@@ -66,6 +70,7 @@ GPUCommon::GPUCommon(GraphicsContext *gfxCtx, Draw::DrawContext *draw) :
 
 	PPGeSetDrawContext(draw);
 	ResetMatrices();
+
 }
 
 void GPUCommon::BeginHostFrame(const DisplayLayoutConfig &config) {
@@ -103,6 +108,12 @@ void GPUCommon::EndHostFrame() {
 }
 
 void GPUCommon::Reinitialize() {
+	// STV_GE_THREAD_v1: sceKernelModule llama esto con el juego en marcha
+	// (reboot de modulo); el memset de dls[] bajo una pasada en vuelo seria
+	// fatal. La barrera espera al worker y materializa lo pendiente.
+	stvge::Barrera();
+	stvge::CandadoGe candadoGe;
+
 	memset(dls, 0, sizeof(dls));
 	for (int i = 0; i < DisplayListMaxCount; ++i) {
 		dls[i].state = PSP_GE_DL_STATE_NONE;
@@ -338,6 +349,7 @@ void GPUCommon::DecimateVideos() {
 }
 
 void GPUCommon::PopDLQueue() {
+	stvge::CandadoDL zonaDL("PopDLQueue");   // contabilidad de listas
 	if(!dlQueue.empty()) {
 		dlQueue.pop_front();
 		if(!dlQueue.empty()) {
@@ -352,6 +364,8 @@ void GPUCommon::PopDLQueue() {
 }
 
 bool GPUCommon::BusyDrawing() {
+	// STV_GE_THREAD_v1: candado (recursivo: DrawSync abajo vuelve a tomarlo).
+	stvge::CandadoGe candadoGe(stvmed::R_CAND_LISTA);
 	// This is about whether the GE is executing right now, not whether lists are queued.  It's
 	// stopped for the duration of a finish callback, and of a signal callback unless that's a
 	// CONTINUE one, which the GE doesn't wait for.  sceGeSaveContext works fine from those.
@@ -387,6 +401,17 @@ void GPUCommon::DumpNextFrame() {
 }
 
 u32 GPUCommon::DrawSync(int mode) {
+	// STV_GE_THREAD_v1: la espera al worker va ANTES del candado (esperar con
+	// el candado tomado seria deadlock con la pasada). Con mode=0 el veredicto
+	// depende de drawCompleteTicks, que el worker recalcula al final de la
+	// pasada: se espera worker idle, se drena, y la logica original decide con
+	// el estado final — nunca peor que lo que hoy tarda el inline. mode=1 es
+	// polling: NO se espera (contestar DRAWING mientras el worker corre es la
+	// semantica correcta), solo candado.
+	if (mode == 0)
+		stvge::EsperarGeParaSync();
+	stvge::CandadoGe candadoGe;
+	stvge::CandadoDL zonaDL("DrawSync");   // contabilidad de listas
 	gpuStats.perFrame.numDrawSyncs++;
 
 	if (mode < 0 || mode > 1)
@@ -423,6 +448,7 @@ u32 GPUCommon::DrawSync(int mode) {
 	if (!top || top->state == PSP_GE_DL_STATE_COMPLETED)
 		return PSP_GE_LIST_COMPLETED;
 
+	stvge::AplicarStallPendiente(top->id, &top->stall);   // STV_STALL_LIBRE_v1
 	// The firmware compares the stall address against the hardware's pc, which a list that's still
 	// waiting behind a completed one (so, we're in its finish callback) hasn't touched yet.
 	if (top->state != PSP_GE_DL_STATE_QUEUED && top->pc == top->stall)
@@ -432,6 +458,14 @@ u32 GPUCommon::DrawSync(int mode) {
 }
 
 int GPUCommon::ListSync(int listid, int mode) {
+	// STV_GE_THREAD_v1: mismo esquema que DrawSync — mode=0 espera worker idle
+	// (no "lista completada": una lista stalleada deja al worker idle sin
+	// completarse y ahi el camino original de waitUntilTicks duerme al hilo
+	// emulado, igual que inline) + drenaje, todo antes del candado.
+	if (mode == 0)
+		stvge::EsperarGeParaSync();
+	stvge::CandadoGe candadoGe;
+	stvge::CandadoDL zonaDL("ListSync");   // contabilidad de listas
 	gpuStats.perFrame.numListSyncs++;
 
 	if (listid < 0 || listid >= DisplayListMaxCount)
@@ -449,6 +483,7 @@ int GPUCommon::ListSync(int listid, int mode) {
 			return PSP_GE_LIST_QUEUED;
 
 		case PSP_GE_DL_STATE_RUNNING:
+			stvge::AplicarStallPendiente(listid, &dl.stall);   // STV_STALL_LIBRE_v1
 			if (dl.pc == dl.stall)
 				return PSP_GE_LIST_STALLING;
 			return PSP_GE_LIST_DRAWING;
@@ -479,6 +514,7 @@ int GPUCommon::ListSync(int listid, int mode) {
 }
 
 int GPUCommon::GetStack(int index, u32 stackPtr) {
+	stvge::CandadoGe candadoGe;  // STV_GE_THREAD_v1: lee currentList->stack bajo candado
 	if (!currentList) {
 		// Seems like it doesn't return an error code?
 		return 0;
@@ -511,6 +547,7 @@ static void CopyMatrix24(u32_le *result, const float *mtx, u32 count, u32 cmdbit
 }
 
 bool GPUCommon::GetMatrix24(GEMatrixType type, u32_le *result, u32 cmdbits) {
+	stvge::CandadoGe candadoGe;  // STV_GE_THREAD_v1: gstate es del worker durante la pasada
 	switch (type) {
 	case GE_MTX_BONE0:
 	case GE_MTX_BONE1:
@@ -562,6 +599,15 @@ void GPUCommon::CopyMatricesToVisible() {
 }
 
 u32 GPUCommon::EnqueueList(u32 listpc, u32 stall, int subIntrBase, PSPPointer<PspGeListArgs> args, bool head, bool *runList) {
+	// STV_GE_THREAD_v1: puro estado (dls[], dlQueue, currentList) — candado y
+	// nada mas; la ejecucion la despacha el caller DESPUES de soltar esto.
+	// Se publica que ESTE camino esta esperando, para que el worker pueda ceder
+	// a mitad de lista. Solo por este: es el unico auditado que no toca estado
+	// de GPU. Ver CederEnComando en StvGeThread.h.
+	stvge::g_esperandoEncola.fetch_add(1, std::memory_order_relaxed);
+	stvge::CandadoGe candadoGe(stvmed::R_CAND_ENCOLA);  // STV_MEDIDOR_ESPERAS_v1
+	stvge::g_esperandoEncola.fetch_sub(1, std::memory_order_relaxed);
+	stvge::CandadoDL testigoDL("EnqueueList");   // zona de contabilidad de listas (ver StvGeThread.h)
 	*runList = false;
 
 	// TODO Check the stack values in missing arg and ajust the stack depth
@@ -637,6 +683,10 @@ u32 GPUCommon::EnqueueList(u32 listpc, u32 stall, int subIntrBase, PSPPointer<Ps
 	dl.startpc = listpc & 0x0FFFFFFF;
 	dl.pc = listpc & 0x0FFFFFFF;
 	dl.stall = stall & 0x0FFFFFFF;
+	if (id < stvge::kStvMaxListas) {   // STV_STALL_LIBRE_v1: lista nueva en el slot -> pendientes viejos invalidos
+		stvge::g_stallGen[id].fetch_add(1, std::memory_order_relaxed);
+		stvge::g_stallPend[id].store(0, std::memory_order_relaxed);
+	}
 	dl.subIntrBase = std::max(subIntrBase, -1);
 	dl.stackptr = 0;
 	dl.signal = PSP_GE_SIGNAL_NONE;
@@ -690,6 +740,8 @@ u32 GPUCommon::EnqueueList(u32 listpc, u32 stall, int subIntrBase, PSPPointer<Ps
 }
 
 u32 GPUCommon::DequeueList(int listid) {
+	stvge::CandadoGe candadoGe(stvmed::R_CAND_LISTA);  // STV_GE_THREAD_v1
+	stvge::CandadoDL zonaDL("DequeueList");   // contabilidad de listas
 	if (listid < 0 || listid >= DisplayListMaxCount || dls[listid].state == PSP_GE_DL_STATE_NONE)
 		return SCE_KERNEL_ERROR_INVALID_ID;
 
@@ -714,6 +766,24 @@ u32 GPUCommon::DequeueList(int listid) {
 }
 
 u32 GPUCommon::UpdateStall(int listid, u32 newstall, bool *runList) {
+	// STV_STALL_LIBRE_v1: ver StvGeThread.h. Sin candado: el worker aplica el limite nuevo.
+	if (stvge::StallLibreActivo() && listid >= 0 && listid < DisplayListMaxCount && listid < stvge::kStvMaxListas) {
+		*runList = false;
+		const DisplayListState st = dls[listid].state;   // lectura sin candado: solo para el codigo de error
+		if (st == PSP_GE_DL_STATE_NONE)
+			return SCE_KERNEL_ERROR_INVALID_ID;
+		if (st == PSP_GE_DL_STATE_COMPLETED)
+			return SCE_KERNEL_ERROR_ALREADY;
+		const uint32_t gen = stvge::g_stallGen[listid].load(std::memory_order_relaxed) & 0x7FFFFFFFu;
+		stvge::g_stallPend[listid].store((1ull << 63) | ((uint64_t)gen << 32) | (uint64_t)(newstall & 0x0FFFFFFC), std::memory_order_release);
+		stvge::g_stallLibres.fetch_add(1, std::memory_order_relaxed);
+		*runList = true;
+		return 0;
+	}
+	stvge::g_esperandoStall.fetch_add(1, std::memory_order_relaxed);   // STV_CEDER_STALL_v1
+	stvge::CandadoGe candadoGe(stvmed::R_CAND_STALL);  // STV_GE_THREAD_v1: dl.stall es el downcount vivo de la pasada
+	stvge::g_esperandoStall.fetch_sub(1, std::memory_order_relaxed);
+	stvge::CandadoDL zonaDL("UpdateStall");   // contabilidad de listas
 	*runList = false;
 	if (listid < 0 || listid >= DisplayListMaxCount || dls[listid].state == PSP_GE_DL_STATE_NONE)
 		return SCE_KERNEL_ERROR_INVALID_ID;
@@ -731,6 +801,8 @@ u32 GPUCommon::UpdateStall(int listid, u32 newstall, bool *runList) {
 }
 
 u32 GPUCommon::Continue(bool *runList) {
+	stvge::CandadoGe candadoGe(stvmed::R_CAND_LISTA);  // STV_GE_THREAD_v1
+	stvge::CandadoDL zonaDL("Continue");   // contabilidad de listas
 	*runList = false;
 	if (!currentList)
 		return 0;
@@ -774,6 +846,8 @@ u32 GPUCommon::Continue(bool *runList) {
 }
 
 u32 GPUCommon::Break(int mode) {
+	stvge::CandadoGe candadoGe(stvmed::R_CAND_LISTA);  // STV_GE_THREAD_v1
+	stvge::CandadoDL zonaDL("Break");   // contabilidad de listas
 	if (mode < 0 || mode > 1)
 		return SCE_KERNEL_ERROR_INVALID_MODE;
 
@@ -841,6 +915,9 @@ u32 GPUCommon::Break(int mode) {
 }
 
 void GPUCommon::PSPFrame() {
+	// STV_GE_THREAD_v1: lo llama el flip (hleAfterFlip) mientras el worker
+	// puede estar en pasada; immCount_/recorder son territorio GPU.
+	stvge::CandadoGe candadoGe(stvmed::R_CAND_LISTA);
 	immCount_ = 0;
 	DecimateVideos();
 	if (dumpNextFrame_) {
@@ -915,6 +992,11 @@ void GPUCommon::UpdatePC(u32 currentPC, u32 newPC) {
 }
 
 void GPUCommon::ReapplyGfxState() {
+	// STV_GE_THREAD_v1: reejecuta ops contra gstate. Llega desde el EmuThread
+	// (sceGeRestoreContext, BeginHostFrame, InterruptEnd) y desde el propio
+	// worker (Execute_End restaurando contexto): el candado recursivo cubre
+	// ambos sin refactorizar.
+	stvge::CandadoGe candadoGe;
 	// The commands are embedded in the command memory so we can just reexecute the words. Convenient.
 	// To be safe we pass 0xFFFFFFFF as the diff.
 
@@ -967,8 +1049,17 @@ inline void GPUCommon::UpdateState(GPURunState state) {
 
 // This is now called when coreState == CORE_RUNNING_GE, in addition to from the various sceGe commands.
 DLResult GPUCommon::ProcessDLQueue() {
+	// OJO: aca NO va una guarda de funcion entera. El worker pasa 2,45 ms
+	// seguidos dentro de esto, y retener el candado fino todo ese tiempo seria
+	// mover el problema de sitio en vez de arreglarlo. La zona se toma SOLO en
+	// las fronteras: elegir la lista, arrancarla, cambiarle el estado y sacarla
+	// de la cola. FastRunLoop corre SIN el fino: ahi solo se toca currentList y
+	// list.pc, que son del worker durante la pasada.
 	if (!resumingFromDebugBreak_) {
-		startingTicks = CoreTiming::GetTicks(currentMIPS);
+		// STV_GE_THREAD_v1: en el worker CoreTiming es territorio ajeno: startingTicks es el tick simulado capturado
+		// AL POSTEAR la orden, el mismo instante en el que el camino inline lo habria leido. La formula de atTicks
+		// queda intacta. (resumingFromDebugBreak_ es imposible en el worker: con debugger se degrada a inline.)
+		startingTicks = stvge::EnWorker() ? stvge::TickDeLaOrden() : CoreTiming::GetTicks(currentMIPS);
 		cyclesExecuted = 0;
 
 		// Still busy with earlier work (e.g. the part of a list before its stall address): run the
@@ -982,6 +1073,7 @@ DLResult GPUCommon::ProcessDLQueue() {
 	TimeCollector collectStat(&gpuStats.perFrame.msProcessingDisplayLists, g_coreCollectDebugStats);
 
 	auto GetNextListIndex = [&]() -> int {
+		stvge::CandadoDL zona("ProcessDLQueue::siguiente");
 		if (dlQueue.empty())
 			return -1;
 		return dlQueue.front();
@@ -1031,8 +1123,12 @@ DLResult GPUCommon::ProcessDLQueue() {
 
 			cycleLastPC = list.pc;
 			cyclesExecuted += 60;
+			stvge::AplicarStallPendiente(list.id, &list.stall);   // STV_STALL_LIBRE_v1
+			{
+				stvge::CandadoDL zona("ProcessDLQueue::arranque");
+				list.state = PSP_GE_DL_STATE_RUNNING;
+			}
 			downcount = ListDowncount(list.pc, list.stall);
-			list.state = PSP_GE_DL_STATE_RUNNING;
 			list.interrupted = false;
 
 			gpuState = list.pc == list.stall ? GPUSTATE_STALL : GPUSTATE_RUNNING;
@@ -1044,6 +1140,7 @@ DLResult GPUCommon::ProcessDLQueue() {
 			resumingFromDebugBreak_ = false;
 			// The bottom part of the gpuState loop below, that wasn't executed
 			// when we bailed.
+			stvge::AplicarStallPendiente(list.id, &list.stall);   // STV_STALL_LIBRE_v1
 			downcount = ListDowncount(list.pc, list.stall);
 			if (gpuState == GPUSTATE_STALL && list.pc != list.stall) {
 				// Unstalled (Can this happen?)
@@ -1055,6 +1152,7 @@ DLResult GPUCommon::ProcessDLQueue() {
 		const bool useFastRunLoop = useFastRunLoop_;
 
 		while (gpuState == GPUSTATE_RUNNING) {
+			stvge::AplicarStallPendiente(list.id, &list.stall);   // STV_STALL_LIBRE_v1
 			if (list.pc == list.stall) {
 				gpuState = GPUSTATE_STALL;
 				downcount = 0;
@@ -1081,6 +1179,7 @@ DLResult GPUCommon::ProcessDLQueue() {
 				}
 			}
 
+			stvge::AplicarStallPendiente(list.id, &list.stall);   // STV_STALL_LIBRE_v1
 			downcount = ListDowncount(list.pc, list.stall);
 			if (gpuState == GPUSTATE_STALL && list.pc != list.stall) {
 				// Unstalled (Can this happen?)
@@ -1132,10 +1231,23 @@ DLResult GPUCommon::ProcessDLQueue() {
 
 		// Some other list could've taken the spot while we dilly-dallied around, so we need the check.
 		// Yes, this does happen.
-		if (list.state != PSP_GE_DL_STATE_QUEUED) {
-			// At the end, we can remove it from the queue and continue.
-			dlQueue.erase(std::remove(dlQueue.begin(), dlQueue.end(), listIndex), dlQueue.end());
+		{
+			stvge::CandadoDL zona("ProcessDLQueue::sacar");
+			if (list.state != PSP_GE_DL_STATE_QUEUED) {
+				// At the end, we can remove it from the queue and continue.
+				dlQueue.erase(std::remove(dlQueue.begin(), dlQueue.end(), listIndex), dlQueue.end());
+			}
 		}
+
+		// STV_GE_THREAD_v1: frontera entre listas. La lista ya termino
+		// (FinishDeferred hecho, estado comiteado, sacada de la cola) y la
+		// siguiente todavia no se eligio — el mismo punto en el que upstream
+		// puede retornar con DLResult::Done. Si el worker esta corriendo, aca
+		// suelta y retoma el candado grueso para que el EmuThread pueda
+		// encolar sin esperar la pasada entera (medido: 4,07 ms por cuadro de
+		// espera en cand_encola en las ventanas lentas). Con la valvula
+		// apagada, o fuera del worker, es un load y una rama.
+		stvge::CederEnFronteraDeLista();
 	}
 
 	currentList = nullptr;
@@ -1276,6 +1388,12 @@ void GPUCommon::Execute_Ret(u32 op, u32 diff) {
 }
 
 void GPUCommon::Execute_End(u32 op, u32 diff) {
+	// Guarda de FUNCION a proposito: aca hay 13 escrituras a campos que el
+	// manejador de interrupciones lee (state, signal, subIntrToken). Trece
+	// guardas puntuales es la forma segura de que se escape una. Esta funcion
+	// atiende el comando END/SIGNAL — no corre por vertice — asi que retener la
+	// zona lo que dura un comando es despreciable frente al riesgo de un hueco.
+	stvge::CandadoDL zonaDL("Execute_End");
 	if (flushOnParams_) {
 		drawEngineCommon_->SubmitQueuedDepth();
 		Flush();
@@ -2016,6 +2134,18 @@ struct DisplayList_v2 {
 };
 
 void GPUCommon::DoState(PointerWrap &p) {
+	// STV_GE_THREAD_v1: un savestate jamas corre con el worker activo. La
+	// barrera espera la pasada y materializa las terminaciones pendientes, asi
+	// lo serializado (dls[], gpuState, ticks) es un estado en reposo y
+	// completo. Cubre a todos los callers (el unico real es __DisplayDoState).
+	stvge::Barrera();
+	stvge::CandadoGe candadoGe;
+	// STV_STALL_LIBRE_v1: ningun limite pendiente queda afuera del savestate (al guardar se aplica;
+	// al cargar, los pendientes viejos no valen para el estado nuevo).
+	for (int i = 0; i < DisplayListMaxCount && i < stvge::kStvMaxListas; i++) {
+		if (p.mode == PointerWrap::MODE_READ) stvge::g_stallPend[i].store(0, std::memory_order_relaxed);
+		else stvge::AplicarStallPendiente(i, &dls[i].stall);
+	}
 	auto s = p.Section("GPUCommon", 1, 9);
 	if (!s)
 		return;
@@ -2158,16 +2288,26 @@ void GPUCommon::WaitForSubmittedDepth() {
 }
 
 void GPUCommon::InterruptStart(int listid) {
+	// STV: SIN candado grueso. Lo unico que toca es interruptRunning, y ese
+	// campo solo lo miran InterruptStart/InterruptEnd y el savestate — no es
+	// estado de GPU. Verificado con grep sobre todo el arbol.
+	stvge::CandadoDL zonaDL("InterruptStart");   // contabilidad de listas
 	interruptRunning = true;
 }
 
 void GPUCommon::InterruptEnd(int listid) {
+	// STV_GE_THREAD_v1: toca dls[], la cola, currentList y puede restaurar contexto (gstate.Restore), asi que va con el
+	// candado grueso. Hasta 1.20.4 el worker podia estar corriendo OTRA lista aca y esperarlo costaba 3 ms por cuadro
+	// (de ahi la limpieza diferida que habia). En 2.0 nada corre mientras una interrupcion esta pendiente
+	// (list.pendingInterrupt detiene ProcessDLQueue), o sea que el worker esta ocioso y el candado esta libre.
+	// Diferir la limpieza ahora seria un error: la lista quedaria en la cola con pendingInterrupt ya en false.
+	stvge::CandadoGe candadoGe(stvmed::R_CAND_INTERRUPT);
+	stvge::CandadoDL zonaDL("InterruptEnd");   // contabilidad de listas
 	interruptRunning = false;
 	isbreak = false;
 
 	DisplayList &dl = dls[listid];
 	dl.pendingInterrupt = false;
-	// TODO: Unless the signal handler could change it?
 	if (dl.state == PSP_GE_DL_STATE_COMPLETED || dl.state == PSP_GE_DL_STATE_NONE) {
 		if (dl.started && dl.context.IsValid()) {
 			gstate.Restore(dl.context);
@@ -2195,6 +2335,21 @@ void GPUCommon::InterruptEnd(int listid) {
 
 // TODO: Maybe cleaner to keep this in GE and trigger the clear directly?
 void GPUCommon::SyncEnd(GPUSyncType waitType, int listid, bool wokeThreads) {
+	// EL CANDADO GRUESO ACA ERA REDUNDANTE, y con el fino activo era ademas el
+	// unico que quedaba esperando. Medido con el medidor de esperas en la
+	// ranura 4: con el fino encendido, cand_interrupt paso de 6 a 3 tomas por
+	// cuadro (desaparecieron las dos de sceGe.cpp) pero siguio costando ~3,0 ms
+	// — o sea que las 3 restantes son estas, y cada una espera el doble.
+	//
+	// El cuerpo de esta funcion es CONTABILIDAD PURA de listas: recorre dls[] y
+	// pasa los COMPLETED a NONE. No toca una sola cosa del estado de GPU, y el
+	// candado fino de la linea de abajo ya cubre exactamente eso. El tratamiento
+	// de dos fases se habia aplicado a sceGe.cpp y a InterruptEnd, pero este
+	// sitio quedo sin tocar.
+	std::optional<stvge::CandadoGe> candadoGe;
+	if (!stvge::DLFinoActivo())
+		candadoGe.emplace(stvmed::R_CAND_INTERRUPT);
+	stvge::CandadoDL zonaDL("SyncEnd");   // contabilidad de listas
 	if (waitType == GPU_SYNC_DRAW && wokeThreads)
 	{
 		for (int i = 0; i < DisplayListMaxCount; ++i) {
@@ -2249,6 +2404,7 @@ int GPUCommon::GetCurrentPrim(GEPrimitiveType *prim, GECommand *outCmd) const {
 }
 
 std::vector<DisplayList> GPUCommon::ActiveDisplayLists() const {
+	stvge::CandadoDL zonaDL("ActiveDisplayLists");   // contabilidad de listas
 	std::vector<DisplayList> result;
 	result.reserve(dlQueue.size());
 
@@ -2260,6 +2416,7 @@ std::vector<DisplayList> GPUCommon::ActiveDisplayLists() const {
 }
 
 void GPUCommon::ResetListPC(int listID, u32 pc) {
+	stvge::CandadoDL zonaDL("ResetListPC");   // contabilidad de listas
 	if (listID < 0 || listID >= DisplayListMaxCount) {
 		_dbg_assert_msg_(false, "listID out of range: %d", listID);
 		return;
@@ -2271,6 +2428,7 @@ void GPUCommon::ResetListPC(int listID, u32 pc) {
 }
 
 void GPUCommon::ResetListStall(int listID, u32 stall) {
+	stvge::CandadoDL zonaDL("ResetListStall");   // contabilidad de listas
 	if (listID < 0 || listID >= DisplayListMaxCount) {
 		_dbg_assert_msg_(false, "listID out of range: %d", listID);
 		return;
@@ -2282,6 +2440,7 @@ void GPUCommon::ResetListStall(int listID, u32 stall) {
 }
 
 void GPUCommon::ResetListState(int listID, DisplayListState state) {
+	stvge::CandadoDL zonaDL("ResetListState");   // contabilidad de listas
 	if (listID < 0 || listID >= DisplayListMaxCount) {
 		_dbg_assert_msg_(false, "listID out of range: %d", listID);
 		return;
@@ -2413,6 +2572,7 @@ static void BlockTransferOverlappingRow(u32 srcAddr, u32 dstAddr, u32 bytes) {
 }
 
 void GPUCommon::DoBlockTransfer(u32 skipDrawReason) {
+	stvmed::Cronometro cronStv(stvmed::R_T_BLOCKXFER);
 	u32 srcBasePtr = gstate.getTransferSrcAddress();
 	u32 srcStride = gstate.getTransferSrcStride();
 
@@ -2642,6 +2802,12 @@ void GPUCommon::NotifyVideoCopy(u32 dest, u32 src, int size) {
 
 bool GPUCommon::PerformMemoryCopy(u32 dest, u32 src, int size, GPUCopyFlag flags) {
 	PROFILE_THIS_SCOPE("gpu_memcpy");
+	// STV_GE_THREAD_v1: las notificaciones de memoria (sceDmac, memset del
+	// kernel, video) consultan y mutan el framebuffer manager desde el
+	// EmuThread; el plano no las listo pero son entradas a territorio GPU
+	// igual que las syscalls sceGe — mismo candado (idem los tres Perform de
+	// abajo; Readback/WriteColor delegan en este).
+	stvge::CandadoGe candadoGe(stvmed::R_CAND_MEMOP);
 	if (size == 0) {
 		_dbg_assert_msg_(false, "Zero-sized PerformMemoryCopy: %08x -> %08x, size %d (flag: %d)", src, dest, size, (int)flags);
 		return false;
@@ -2691,6 +2857,7 @@ bool GPUCommon::PerformMemoryCopy(u32 dest, u32 src, int size, GPUCopyFlag flags
 
 bool GPUCommon::PerformMemorySet(u32 dest, u8 v, int size) {
 	PROFILE_THIS_SCOPE("gpu_memset");
+	stvge::CandadoGe candadoGe(stvmed::R_CAND_MEMOP);  // STV_GE_THREAD_v1
 	if (size == 0) {
 		_dbg_assert_msg_(false, "Zero-sized PerformMemorySet: %08x, value %02x, size %d", dest, v, size);
 		return false;
@@ -2749,6 +2916,7 @@ bool GPUCommon::PerformWriteColorFromMemory(u32 dest, int size) {
 }
 
 void GPUCommon::PerformWriteFormattedFromMemory(u32 addr, int size, int frameWidth, GEBufferFormat format, int rectWidth) {
+	stvge::CandadoGe candadoGe(stvmed::R_CAND_MEMOP);  // STV_GE_THREAD_v1
 	NoteVideoRange(addr, (u32)size, (u32)(rectWidth * BufferFormatBytesPerPixel(format)));
 	bool rectWritten = false;
 	if (Memory::IsVRAMAddress(addr)) {
@@ -2775,6 +2943,7 @@ bool GPUCommon::PerformReadbackStencilToMemory(u32 dest, int size) {
 }
 
 bool GPUCommon::PerformWriteStencilFromMemory(u32 dest, int size, WriteStencil flags) {
+	stvge::CandadoGe candadoGe(stvmed::R_CAND_MEMOP);  // STV_GE_THREAD_v1
 	if (framebufferManager_->MayIntersectFramebufferColor(dest)) {
 		framebufferManager_->PerformWriteStencilFromMemory(dest, size, flags);
 		return true;

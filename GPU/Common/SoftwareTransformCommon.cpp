@@ -31,6 +31,7 @@
 #include "GPU/Common/FramebufferManagerCommon.h"
 #include "GPU/Common/GPUStateUtils.h"
 #include "GPU/Common/SoftwareTransformCommon.h"
+#include "Common/StvProp.h"
 #include "GPU/Common/ShaderUniforms.h"
 #include "GPU/Common/TransformCommon.h"
 #include "GPU/Common/VertexDecoderCommon.h"
@@ -167,6 +168,10 @@ SoftwareTransformAction RunSoftwareTransform(SoftwareTransformParams &params, in
 	// Only ExpandRectangles sets this, for the draw it expands.
 	gstate_c.nextDepalLockedByte = 0;
 
+	result->stvCubre = false;
+	result->stvBboxValido = false;
+	result->stvClearAlpha = false;
+
 	TransformedVertex *transformed = params.transformed;
 	VertexReader reader(params.decoded, decVtxFormat, vertType);
 	if (throughmode) {
@@ -218,25 +223,133 @@ SoftwareTransformAction RunSoftwareTransform(SoftwareTransformParams &params, in
 		// TODO: This bleeds outside the play area in non-buffered mode. Big deal? Probably not.
 		// TODO: Allow creating a depth clear and a color draw.
 		bool reallyAClear = false;
+		// STV (dcload): caja envolvente del draw y si la cubre POR COMPLETO. En Vulkan
+		// el loadOp solo afecta al area de render del pase, asi que la pregunta util
+		// no es "cubre el framebuffer" sino "cubre el area que el pase termina
+		// tocando": eso se decide en el runner comparando esta caja con renderArea.
+		result->stvCubre = false;
+		result->stvBboxValido = false;
+		result->stvBbox[0] = result->stvBbox[1] = result->stvBbox[2] = result->stvBbox[3] = 0.0f;
+		if (throughmode && numDecodedVerts >= 2 && (prim == GE_PRIM_RECTANGLES || prim == GE_PRIM_TRIANGLES)) {
+			float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
+			for (int i = 0; i < numDecodedVerts; i++) {
+				minx = std::min(minx, transformed[i].x); maxx = std::max(maxx, transformed[i].x);
+				miny = std::min(miny, transformed[i].y); maxy = std::max(maxy, transformed[i].y);
+			}
+			result->stvBbox[0] = minx; result->stvBbox[1] = miny; result->stvBbox[2] = maxx; result->stvBbox[3] = maxy;
+			result->stvBboxValido = true;
+			if (prim == GE_PRIM_RECTANGLES) {
+				if (numDecodedVerts == 2) {
+					result->stvCubre = true;   // un solo rectangulo: cubre su caja por definicion
+				} else {
+					// tira de rectangulos: la prueba de IsReallyAClear contra la propia caja
+					result->stvCubre = minx <= 0.0f && miny <= 0.0f && IsReallyAClear(transformed, numDecodedVerts, maxx, maxy);
+				}
+			} else if (numDecodedVerts >= 6 && numDecodedVerts <= 4096) {
+				// reticula completa (vertices duplicados permitidos), como en el clear por malla
+				std::vector<float> xs, ys;
+				for (int i = 0; i < numDecodedVerts; i++) {
+					if (std::find(xs.begin(), xs.end(), transformed[i].x) == xs.end()) xs.push_back(transformed[i].x);
+					if (std::find(ys.begin(), ys.end(), transformed[i].y) == ys.end()) ys.push_back(transformed[i].y);
+				}
+				if (xs.size() >= 2 && ys.size() >= 2 && xs.size() <= 256 && ys.size() <= 256 && xs.size() * ys.size() <= (size_t)numDecodedVerts) {
+					std::vector<uint8_t> visto(xs.size() * ys.size(), 0); size_t distintos = 0;
+					for (int i = 0; i < numDecodedVerts; i++) {
+						size_t ix = std::find(xs.begin(), xs.end(), transformed[i].x) - xs.begin();
+						size_t iy = std::find(ys.begin(), ys.end(), transformed[i].y) - ys.begin();
+						if (!visto[iy * xs.size() + ix]) { visto[iy * xs.size() + ix] = 1; distintos++; }
+					}
+					result->stvCubre = distintos == xs.size() * ys.size();
+				}
+			}
+		}
 		if (numDecodedVerts > 1 && prim == GE_PRIM_RECTANGLES && gstate.isModeClear() && throughmode) {
 			int scissorX2 = gstate.getScissorX2() + 1;
 			int scissorY2 = gstate.getScissorY2() + 1;
 			reallyAClear = IsReallyAClear(transformed, numDecodedVerts, scissorX2, scissorY2);
 		}
+		// STV (clrmesh): God of War limpia con una MALLA DE TRIANGULOS en modo clear
+		// (558 vertices, mismo color y z), no con rectangulos, y la deteccion de
+		// arriba no la ve: el pase carga color+depth enteros para pisarlos.
+		// Condiciones: through, triangulos, todos los vertices con el mismo color y
+		// z, la caja envolvente cubre el scissor Y la suma de areas de los triangulos
+		// es el area de la caja (sin huecos ni solapes). Si la mascara de alpha no
+		// coincide con la de color, Vulkan no puede respetarla: solo se convierte con
+		// la bandera de compat ClearMeshIgnoresAlpha (o debug.stv.clrmesh=2).
+		// debug.stv.clrmesh: vacio/1 = activo, 0 = apagado, 2 = ignorar alpha siempre.
+		static int stvClrMesh = -1;
+		if (stvClrMesh < 0) stvClrMesh = StvPropDef("debug.stv.clrmesh", 1);
+		bool stvMeshClear = false;
+		if (stvClrMesh >= 1 && !reallyAClear && numDecodedVerts >= 6 && prim == GE_PRIM_TRIANGLES && gstate.isModeClear() && throughmode) {
+			const float sx2 = gstate.getScissorX2() + 1, sy2 = gstate.getScissorY2() + 1;
+			const u32 c = transformed[0].color0_32; const float z = transformed[0].z;
+			float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
+			bool uniforme = true;
+			for (int i = 0; i < numDecodedVerts; i++) {
+				if (transformed[i].color0_32 != c || transformed[i].z != z) { uniforme = false; break; }
+				minx = std::min(minx, transformed[i].x); maxx = std::max(maxx, transformed[i].x);
+				miny = std::min(miny, transformed[i].y); maxy = std::max(maxy, transformed[i].y);
+			}
+			if (uniforme && minx <= 0.0f && miny <= 0.0f && maxx >= sx2 && maxy >= sy2) {
+				// La malla es INDEXADA (558 vertices = reticula de 31x18 en GoS): aca no
+				// estan los indices, asi que la prueba de "sin huecos" es la de reticula
+				// completa: X = valores unicos de x, Y = de y, y esta presente CADA par
+				// (x, y). Un juego que manda la reticula entera del scissor en modo clear
+				// con un solo color y z esta limpiando la pantalla.
+				std::vector<float> xs, ys;
+				xs.reserve(64); ys.reserve(64);
+				for (int i = 0; i < numDecodedVerts; i++) {
+					if (std::find(xs.begin(), xs.end(), transformed[i].x) == xs.end()) xs.push_back(transformed[i].x);
+					if (std::find(ys.begin(), ys.end(), transformed[i].y) == ys.end()) ys.push_back(transformed[i].y);
+				}
+				// Los vertices pueden venir DUPLICADOS (GoS: 9 bandas de 2 filas x 31,
+				// con las filas compartidas repetidas: 558 vertices para 31x10 puntos).
+				// Lo que se exige es que ESTE cada punto de la reticula, no que no sobren.
+				bool reticula = xs.size() >= 2 && ys.size() >= 2 && xs.size() * ys.size() <= (size_t)numDecodedVerts && xs.size() <= 256 && ys.size() <= 256;
+				if (reticula) {
+					std::vector<uint8_t> visto(xs.size() * ys.size(), 0);
+					size_t distintos = 0;
+					for (int i = 0; i < numDecodedVerts; i++) {
+						size_t ix = std::find(xs.begin(), xs.end(), transformed[i].x) - xs.begin();
+						size_t iy = std::find(ys.begin(), ys.end(), transformed[i].y) - ys.begin();
+						if (!visto[iy * xs.size() + ix]) { visto[iy * xs.size() + ix] = 1; distintos++; }
+					}
+					reticula = distintos == xs.size() * ys.size();
+				}
+				bool alphaOk = gstate.isClearModeColorMask() == gstate.isClearModeAlphaMask()
+					|| stvClrMesh >= 2 || PSP_CoreParameter().compat.flags().ClearMeshIgnoresAlpha;
+				if (reticula && alphaOk) {
+					stvMeshClear = true;
+					reallyAClear = true;
+					// Si la mascara de alpha esta apagada y aun asi convertimos, el color ya
+					// recibe el alpha del vertice: el stencil (el MISMO canal en la PSP) tiene
+					// que recibirlo tambien. Ademas en Mali depth y stencil comparten buffer:
+					// un stencil en KEEP obliga a cargar lo que el clear de depth se ahorraba.
+					result->stvClearAlpha = gstate.isClearModeColorMask() != gstate.isClearModeAlphaMask();
+					static int nMesh = 0; if (++nMesh % 600 == 1) STV_LOG("STVCLRMESH: %d mallas convertidas en clear (verts=%d reticula %zux%zu color=%08x z=%.4f)", nMesh, numDecodedVerts, xs.size(), ys.size(), c, z);
+				} else {
+					static int nRech = 0; if (nRech++ < 5) STV_LOG("STVCLRMESH rechazo: reticula=%d (%zu x %zu, verts=%d) alphaOk=%d", (int)reticula, xs.size(), ys.size(), numDecodedVerts, (int)alphaOk);
+				}
+			} else {
+				static int nRech2 = 0; if (nRech2++ < 5) STV_LOG("STVCLRMESH rechazo previo: uniforme=%d min %.1f,%.1f max %.1f,%.1f sx2=%.0f sy2=%.0f", (int)uniforme, minx, miny, maxx, maxy, sx2, sy2);
+			}
+		}
 		if (params.allowClear && reallyAClear && gl_extensions.gpuVendor != GPU_VENDOR_IMGTEC) {
 			// If alpha is not allowed to be separate, it must match for both depth/stencil and color.  Vulkan requires this.
 			bool alphaMatchesColor = gstate.isClearModeColorMask() == gstate.isClearModeAlphaMask();
 			bool depthMatchesStencil = gstate.isClearModeAlphaMask() == gstate.isClearModeDepthMask();
+			if (stvMeshClear) { alphaMatchesColor = true; depthMatchesStencil = true; }  // STV (clrmesh)
 			bool matchingComponents = params.allowSeparateAlphaClear || (alphaMatchesColor && depthMatchesStencil);
 			bool stencilNotMasked = !gstate.isClearModeAlphaMask() || gstate.getStencilWriteMask() == 0x00;
 			// The color mask applies to clears too (gpu/stencil/writemask), which a hardware clear can't do.
 			bool colorNotMasked = !gstate.isClearModeColorMask() || (gstate.pmskc & 0xFFFFFF) == 0;
 			if (matchingComponents && stencilNotMasked && colorNotMasked) {
-				float depth = std::clamp(transformed[1].z, 0.0f, 65535.0f) / 65535.0f;
+				const TransformedVertex &vc = stvMeshClear ? transformed[0] : transformed[1];  // STV: en la malla todos son iguales
+				float depth = std::clamp(vc.z, 0.0f, 65535.0f) / 65535.0f;
 				// Non-zero depth clears are unusual, but some drivers don't match drawn depth values to cleared values.
 				// Games sometimes expect exact matches (see #12626, for example) for equal comparisons.
 				if (!(params.everUsedEqualDepth && gstate.isClearModeDepthMask() && depth > 0.0f && depth < 1.0f)) {
-					result->color = transformed[1].color0_32;
+					result->color = vc.color0_32;
 					result->depth = depth;
 					gpuStats.perFrame.numClears++;
 					return SW_CLEAR;

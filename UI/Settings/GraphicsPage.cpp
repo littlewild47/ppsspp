@@ -104,6 +104,45 @@ static void OnRenderingDevice(SettingsPageHost *host) {
 	}
 }
 
+// STV_ESCALA_v1: las escalas fraccionales viven en el selector nativo, entre sus enteros vecinos, marcadas "(STV)".
+// PopupMultiChoice exige un int contiguo: edita un indice estatico mapeado a los pares (iInternalResolution, iStvEscala).
+// Las entradas STV llevan su ancla entera (125/150/175 con x2, 225/250/265/275 con x3). Ambas claves son PER_GAME.
+static void StvSelectorResolucion(SettingsPage *page) {
+	SettingsPageHost *host = page->Host();
+	page->Custom("Rendering Resolution", [host](UI::ViewGroup *parent) -> UI::View * {
+		static const char *resoluciones[] = { "Auto (1:1)", "1x PSP", "1.25x PSP (STV)", "1.5x PSP (STV)", "1.75x PSP (STV)", "2x PSP", "2.25x PSP (STV)", "2.5x PSP (STV)", "Panel 1:1 (STV)", "2.75x PSP (STV)", "3x PSP", "4x PSP", "5x PSP", "6x PSP", "7x PSP", "8x PSP", "9x PSP", "10x PSP" };
+		static const int mapaInterna[] = { 0, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 4, 5, 6, 7, 8, 9, 10 };
+		static const int mapaEscala[]  = { 0, 0, 125, 150, 175, 0, 225, 250, 265, 275, 0, 0, 0, 0, 0, 0, 0, 0 };
+		static int indice;
+		indice = 0;
+		for (int i = 0; i < (int)ARRAY_SIZE(mapaInterna); i++) {
+			if (mapaInterna[i] != g_Config.iInternalResolution)
+				continue;
+			if (mapaEscala[i] == g_Config.iStvEscala) {
+				indice = i;
+				break;
+			}
+			if (mapaEscala[i] == 0)  // Sin par exacto: la entrada de la resolucion entera.
+				indice = i;
+		}
+		auto gr = GetI18NCategory(I18NCat::GRAPHICS);
+		UI::PopupMultiChoice *choice = parent->Add(new UI::PopupMultiChoice(&indice, gr->T("Rendering Resolution"), resoluciones, 0, ARRAY_SIZE(resoluciones), I18NCat::GRAPHICS, host->PageScreenManager()));
+		choice->OnChoice.Add([](UI::EventParams &) {
+			const int i = std::clamp(indice, 0, (int)ARRAY_SIZE(mapaInterna) - 1);
+			g_Config.iInternalResolution = mapaInterna[i];
+			g_Config.iStvEscala = mapaEscala[i];
+			if (g_Config.iAndroidHwScale == 1) {
+				System_RecreateActivity();
+			}
+			System_PostUIMessage(UIMessage::GPU_RENDER_RESIZED);
+		});
+		choice->SetEnabledFunc([] {
+			return !g_Config.bSoftwareRendering && !g_Config.bSkipBufferEffects;
+		});
+		return choice;
+	});
+}
+
 static void BuildSpeedHacksPage(SettingsPage *page) {
 	using namespace UI;
 
@@ -276,9 +315,18 @@ void BuildGraphicsSettings(SettingsPage *page) {
 		}
 	}
 
-	page->Setting(&g_Config.iInternalResolution).EnabledFunc([] {
-		return !g_Config.bSoftwareRendering && !g_Config.bSkipBufferEffects;
-	});
+	StvSelectorResolucion(page);
+
+	// STV F6: el worker del GE, on/off para el usuario (PER_GAME). PorVblank relee la config cada cuadro y cambia en
+	// frontera segura. La prop debug.stv.ge del banco lo pisa cuando esta puesta.
+	page->Bool(&g_Config.bStvWorkerGE, "GE thread on another core (STV)");
+
+	// STV_FPSCAP_v1: techo de cuadros presentados; no toca la velocidad de emulacion.
+	{
+		SettingItem &tope = page->IntSlider(&g_Config.iSTVFpsCap, 0, 60, "Frame rate cap (STV)").Default(0).Step(5);
+		tope.zeroLabel = "Off";
+		tope.units = std::string(GetI18NCategory(I18NCat::GRAPHICS)->T("FPS"));
+	}
 
 	if (deviceType != DEVICE_TYPE_VR) {
 		page->Setting(&g_Config.bSoftwareRendering).EnabledFunc([] {
