@@ -37,19 +37,95 @@ namespace MIPSComp {
 using namespace Arm64Gen;
 using namespace Arm64IRJitConstants;
 
+// STV_RETORNO_v1 (2026-12-26). Every jr ra looked its block up in the block shadow, which is as large as the RAM: a cold line
+// each time, 5 % of the EmuThread in Spider-Man 3. Instead, a call writes down (return address, host code to go to) in a
+// 64 entry table indexed by the stack pointer, which is the same again when the function returns. The return only
+// compares the address, so whatever a game does to its stack or threads, a wrong entry is a miss and never a wrong jump.
+// The host code is an exit linked to the return block, so it checks the downcount as any other.
+bool Arm64JitBackend::StvEsRetorno(IRReg reg) const {
+	for (int i = compilingIndex_ - 1; i >= 0 && i > compilingIndex_ - 8; --i) {
+		const IRInst &a = compilingInsts_[i];
+		if (a.op == IROp::AndConst && a.dest == reg)
+			return a.src1 == MIPS_REG_RA;
+	}
+	return false;
+}
+
+bool Arm64JitBackend::StvDirRetorno(uint32_t *ra) const {
+	for (int i = compilingIndex_ - 1; i >= 0 && i > compilingIndex_ - 24; --i) {
+		const IRInst &a = compilingInsts_[i];
+		if (a.op == IROp::SetConst && a.dest == MIPS_REG_RA) {
+			*ra = a.constant;
+			return (a.constant & 3) == 0;
+		}
+		const IRMeta *m = GetIRMeta(a.op);
+		if ((m->flags & IRFLAG_EXIT) != 0)
+			return false;
+		if (a.dest == MIPS_REG_RA && m->types[0] == 'G' && (m->flags & (IRFLAG_SRC3 | IRFLAG_SRC3DST)) == 0)
+			return false;
+	}
+	return false;
+}
+
+// After FlushAll. Returns where the ADR is, to be filled in once the address is known.
+const u8 *Arm64JitBackend::StvAnotarLlamada(uint32_t ra) {
+	const int off = (int)offsetof(MIPSState, stvRetorno);
+	UBFX(SCRATCH1, W19, 4, 6);
+	ADD(SCRATCH1_64, CTXREG, SCRATCH1_64, ArithOption(SCRATCH1_64, ST_LSL, 4));
+	MOVI2R(SCRATCH2, ra);
+	STR(INDEX_UNSIGNED, SCRATCH2, SCRATCH1_64, off);
+	const u8 *adr = GetCodePtr();
+	ADR(SCRATCH2_64, 0);
+	STR(INDEX_UNSIGNED, SCRATCH2_64, SCRATCH1_64, off + 8);
+	return adr;
+}
+
+void Arm64JitBackend::StvCerrarLlamada(const u8 *adr, uint32_t ra) {
+	const u8 *vuelta = GetCodePtr();
+	ARM64XEmitter e(adr, GetWritablePtrFromCodePtr(adr));
+	e.ADR(SCRATCH2_64, (s32)(vuelta - adr));
+	WriteConstExit(ra);
+}
+
 void Arm64JitBackend::CompIR_Exit(IRInst inst) {
 	CONDITIONAL_DISABLE;
 
 	ARM64Reg exitReg = INVALID_REG;
+	uint32_t ra = 0;
+	bool llamada = false;
+	const u8 *adrLlamada = nullptr;
 	switch (inst.op) {
 	case IROp::ExitToConst:
 		FlushAll();
+		if (stvRetorno_ && StvDirRetorno(&ra)) {
+			const u8 *adr = StvAnotarLlamada(ra);
+			WriteConstExit(inst.constant);
+			StvCerrarLlamada(adr, ra);
+			break;
+		}
 		WriteConstExit(inst.constant);
 		break;
 
 	case IROp::ExitToReg:
 		exitReg = regs_.MapGPR(inst.src1);
 		FlushAll();
+		if (stvRetorno_ && StvEsRetorno(inst.src1)) {
+			const int off = (int)offsetof(MIPSState, stvRetorno);
+			UBFX(SCRATCH1, W19, 4, 6);
+			ADD(SCRATCH1_64, CTXREG, SCRATCH1_64, ArithOption(SCRATCH1_64, ST_LSL, 4));
+			LDR(INDEX_UNSIGNED, SCRATCH2, SCRATCH1_64, off);
+			LDR(INDEX_UNSIGNED, SCRATCH1_64, SCRATCH1_64, off + 8);
+			CMP(SCRATCH2, exitReg);
+			FixupBranch no = B(CC_NEQ);
+			BR(SCRATCH1_64);
+			SetJumpTarget(no);
+			MOV(SCRATCH1, exitReg);
+			B(stvSalidaPorReg_);
+			break;
+		}
+		llamada = stvRetorno_ && StvDirRetorno(&ra);
+		if (llamada)
+			adrLlamada = StvAnotarLlamada(ra);
 		MOV(SCRATCH1, exitReg);
 		// The dispatcher's lookup, here: each of these then has its own indirect branch, which the
 		// CPU predicts far better than one shared by every jr. Anything unusual goes the long way.
@@ -68,6 +144,8 @@ void Arm64JitBackend::CompIR_Exit(IRInst inst) {
 			ADD(SCRATCH1_64, JITBASEREG, SCRATCH1_64);
 			BR(SCRATCH1_64);
 		}
+		if (llamada)
+			StvCerrarLlamada(adrLlamada, ra);
 		break;
 
 	case IROp::ExitToPC:
