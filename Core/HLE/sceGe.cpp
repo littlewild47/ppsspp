@@ -42,7 +42,6 @@
 #include "GPU/GPUState.h"
 #include "GPU/GPUCommon.h"
 #include <optional>
-#include "ext/xxhash.h"
 #include "Common/StvProp.h"
 #include "Common/TimeUtil.h"
 #if PPSSPP_PLATFORM(ANDROID)
@@ -105,15 +104,15 @@ static std::list<GeInterruptData> ge_pending_cb;
 // (Spider-Man 3). Si el juego ya no tiene que correr y la lista en curso esta entera (sin stall), se llama YA a su funcion
 // de fin; la contabilidad (COMPLETED, sacarla de la cola, despertar a ListSync/DrawSync) queda para el final real, que no la
 // vuelve a llamar. El dato que recibe la funcion esta al final de la lista: se usa el de la ultima vez que corrio la misma.
-// RIESGO: el juego puede reescribir memoria que la lista todavia lee. "pisadas" cuenta las listas en que la parte que faltaba leer
-// al avisar cambio antes de que el hilo del GE llegara al final (lo mira el, al terminar).
+// RIESGO: el juego puede reescribir memoria que la lista todavia lee; por eso va solo con la bandera por juego StvOcioTotal.
+// Medido en Spider-Man 3 (instrumento, valvula en 2): en el medio cambia UNA palabra, la primera de la lista, que el hilo del
+// GE ya leyo (de ahi el pc != startpc). "pisadas" cuenta los casos en que cambio algo mas alla de esa palabra.
 struct StvAvisoPrev { u16 token; u32 pc; };
 static std::map<u32, StvAvisoPrev> g_avisoPrev;   // por direccion de lista
 static int g_avisoEnCurso = -1;
-struct StvAvisada { bool si; u16 token; u32 pc; u32 ini; u64 hash; };
+struct StvAvisada { bool si; u16 token; u32 pc; };
 static StvAvisada g_avisada[64];
 static u32 g_avisoN = 0, g_avisoFallos = 0, g_avisoPisadas = 0, g_avisoSinDato = 0;
-static u64 g_avisoFalta = 0;   // bytes de lista sin leer al avisar
 
 static void StvAvisoLimpiar() {
 	g_avisoEnCurso = -1;
@@ -130,7 +129,7 @@ static void StvAvisoFoto(u32 ini, u32 fin, u32 pc) {
 	g_avisoFotoIni = ini; g_avisoFotoFin = fin; g_avisoFotoPc = pc; g_avisoFotoT = time_now_d();
 	g_avisoFoto.assign(Memory::GetPointerUnchecked(ini), Memory::GetPointerUnchecked(ini) + (fin - ini));
 }
-static void StvAvisoComparar(const StvAvisada &a) {
+static void StvAvisoComparar() {
 	if (g_avisoFoto.empty())
 		return;
 	const u8 *m = Memory::GetPointerUnchecked(g_avisoFotoIni);
@@ -139,7 +138,7 @@ static void StvAvisoComparar(const StvAvisada &a) {
 		if (memcmp(m + i, &g_avisoFoto[i], 4)) { if (!n++) lo = g_avisoFotoIni + (u32)i; hi = g_avisoFotoIni + (u32)i; }
 	}
 	const bool dentro = g_avisoFotoPc >= g_avisoFotoIni && g_avisoFotoPc < g_avisoFotoFin;
-	if (n && (!dentro || hi >= g_avisoFotoPc))
+	if (n && hi > g_avisoFotoIni)
 		g_avisoPisadas++;
 #if PPSSPP_PLATFORM(ANDROID)
 	static int c = 0;
@@ -147,9 +146,6 @@ static void StvAvisoComparar(const StvAvisada &a) {
 		__android_log_print(ANDROID_LOG_INFO, "STV", "AVF lista %08x-%08x pc=%08x%s cambiadas=%d %08x-%08x en %.0f us", g_avisoFotoIni, g_avisoFotoFin, g_avisoFotoPc, dentro ? "" : " (fuera)", n, lo, hi, (time_now_d() - g_avisoFotoT) * 1e6);
 #endif
 	g_avisoFoto.clear();
-}
-static u64 StvAvisoHash(u32 ini, u32 fin) {
-	return fin > ini && fin - ini < 0x100000 && Memory::IsValidRange(ini, fin - ini) ? XXH3_64bits(Memory::GetPointerUnchecked(ini), fin - ini) : 0;
 }
 static int geSyncEvent;
 static int geInterruptEvent;
@@ -564,7 +560,7 @@ bool __GeTriggerInterrupt(int listid, u32 pc, u64 atTicks) {
 	if (stvge::EnWorker()) {
 		const StvAvisada &a = g_avisada[listid & 63];   // STV_AVISO_v1, con g_muDL
 		if (a.si)
-			StvAvisoComparar(a);
+			StvAvisoComparar();
 		stvge::PostearInterrupt(listid, pc, atTicks);
 		return true;
 	}
@@ -598,22 +594,21 @@ bool __GeAdelantarAviso() {
 	static u32 llamadas = 0;
 #if PPSSPP_PLATFORM(ANDROID)
 	if (++llamadas % 600 == 0)
-		__android_log_print(ANDROID_LOG_INFO, "STV", "STV: avisos adelantados %u de %u dato_errado=%u pisadas=%u sin_dato=%u falta=%u B (STV_AVISO_v1, debug.stv.ge.aviso)", g_avisoN, llamadas, g_avisoFallos, g_avisoPisadas, g_avisoSinDato, (u32)(g_avisoFalta / std::max(1u, g_avisoN)));
+		__android_log_print(ANDROID_LOG_INFO, "STV", "STV: avisos adelantados %u de %u dato_errado=%u pisadas=%u sin_dato=%u (STV_AVISO_v1, debug.stv.ge.aviso)", g_avisoN, llamadas, g_avisoFallos, g_avisoPisadas, g_avisoSinDato);
 #endif
 	stvge::CandadoDL zonaDL("__GeAdelantarAviso");
 	if (g_avisoEnCurso >= 0 || !ge_pending_cb.empty() || stvge::HayTerminaciones())
 		return false;
 	const DisplayList *dl = gpu->StvListaActual();
 	if (!dl || dl->state != PSP_GE_DL_STATE_RUNNING || dl->pendingInterrupt || !dl->interruptsEnabled || dl->stall != 0 ||
-		dl->signal != PSP_GE_SIGNAL_NONE || dl->subIntrBase < 0 || dl->id >= 64 || g_avisada[dl->id].si)
+		dl->signal != PSP_GE_SIGNAL_NONE || dl->subIntrBase < 0 || dl->id >= 64 || g_avisada[dl->id].si || dl->pc == dl->startpc)
 		return false;
 	auto it = g_avisoPrev.find(dl->startpc);
 	if (it == g_avisoPrev.end()) {
 		g_avisoSinDato++;
 		return false;
 	}
-	g_avisada[dl->id] = StvAvisada{ true, it->second.token, it->second.pc, dl->pc, StvAvisoHash(dl->pc, it->second.pc) };
-	g_avisoFalta += it->second.pc > dl->pc ? it->second.pc - dl->pc : 0;
+	g_avisada[dl->id] = StvAvisada{ true, it->second.token, it->second.pc };
 	g_avisoEnCurso = dl->id;
 	StvAvisoFoto(dl->startpc, it->second.pc, dl->pc);
 	GeInterruptData intrdata;

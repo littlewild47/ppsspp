@@ -977,8 +977,8 @@ void EsperarAntesDeOcio() {
 	// STV_AVISO_v1: en vez de esperar, darle al juego el aviso de fin que espera (ver sceGe.cpp).
 	static int cadaAviso = 0, aviso = 0;
 	if (cadaAviso++ % 256 == 0)
-		aviso = StvPropDef("debug.stv.ge.aviso", 0);
-	if (aviso != 0 && __GeAdelantarAviso()) {
+		aviso = StvPropDef("debug.stv.ge.aviso", 1);
+	if (aviso != 0 && g_ocio == 3 && __GeAdelantarAviso()) {
 		stvtraza::Anotar('A');
 		return;
 	}
