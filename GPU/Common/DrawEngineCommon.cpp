@@ -409,7 +409,8 @@ static inline Vec4F32 DivideExact(Vec4F32 a, Vec4F32 b) {
 }
 
 // STV_ZRUTA_v1 (instrument): debug.stv.zruta, bits that turn off the depth fallbacks for GPUs without clip distances:
-// 1 = fragment shader depth clamp, 2 = CPU clipping and culling, 4 = the vertex Z snap (VertexShaderGenerator.cpp).
+// 1 = fragment shader depth clamp, 2 = CPU clipping and culling, 4 = the vertex Z snap (VertexShaderGenerator.cpp),
+// 8 = STV_RECORTE_SUELO_v1, 16 = only its discard.
 int StvZRuta() {
 	static const int ruta = StvPropDef("debug.stv.zruta", 0);
 	return ruta;
@@ -798,8 +799,18 @@ static bool TestBoundingBoxFast(const float *cullMatrix, const void *vdata, cons
 	// Otherwise the CPU clips at the near plane and culls like the GE, including the range culling after clipping, and
 	// the vertices stay on hardware transform, the same math as the other passes over the surface: mixing in software
 	// transform made those depth tests fail on PowerVR. What it can't clip is left to the clip distance.
+	// STV_RECORTE_SUELO_v1 (2026-12-26): without clip distances (Mali-G57 r40), clipPlanesDoIt has no clip planes to do it.
+	// Changing the triangles of the draws that cross a plane (software transform, or clipping on the CPU) gives them other
+	// depths than the other passes over the surface, that are batched differently and may not cross it: blocks of ground
+	// without its light in Colin McRae Rally 2005 (EQUAL test). The planes are the depth range's limits, so the fragment
+	// shader's discard takes away the same, and the triangles stay as they are. debug.stv.zruta bit 8 goes back.
+	const bool stvPlanosPorDescarte = clipPlanesDoIt && !correctCullAfterClip && !gstate_c.Use(GPU_USE_CLIP_DISTANCE) && !(StvZRuta() & 8);
 	const bool cpuCulls = cpuCullSupported && !gpuDoesZ && (!clipPlanesDoIt || correctCullAfterClip) && gstate.isDepthClipEnabled() && (gstate_c.Use(GPU_USE_CLIP_DISTANCE) || CpuCanClipAll());
-	if (cpuCulls) {
+	if (stvPlanosPorDescarte) {
+		if (AnyCompareBitsSet(anyOutsideZ) && !(StvZRuta() & 16)) {
+			flags |= ClipInfoFlags::MinMaxZDiscard;
+		}
+	} else if (cpuCulls) {
 		if (AnyCompareBitsSet(anyOutsideZ)) {
 			flags |= ClipInfoFlags::CpuCull;
 		}

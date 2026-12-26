@@ -919,11 +919,12 @@ void DrawEngineVulkan::Flush() {
 			const UB_VS_FS_Base &u = shaderManager_->StvUbBase();
 			VShaderID stvVs; FShaderID stvFs;
 			shaderManager_->GetShaderIDs(prim, dec_->VertexType(), &stvVs, &stvFs, pipelineState_, true, cpuClip.ShaderFlags(clipInfoFlags_));
-			STV_LOG("ZL %d fb=%06x z=%d/%d/%d p=%d n=%d e=%d nd=%d cl=%x cpu=%d hO=%08x hS=%08x P=%08x V=%08x W=%08x vp=%08x xy=%08x ro=%08x vs=%08x%08x fs=%08x%08x cull=%d rev=%d", stvZLogN++,
+			STV_LOG("ZL %d fb=%06x z=%d/%d/%d p=%d n=%d e=%d nd=%d cl=%x cpu=%d hO=%08x hS=%08x P=%08x V=%08x W=%08x vp=%08x xy=%08x ro=%08x vs=%08x%08x fs=%08x%08x cull=%d rev=%d rango=%d-%d zc=%.1f zs=%.1f", stvZLogN++,
 				gstate.getFrameBufRawAddress(), gstate.isDepthTestEnabled(), gstate.getDepthTestFunction(), gstate.isDepthWriteEnabled(), (int)prim, vertexCount, useElements, numDrawVerts_,
 				(int)clipInfoFlags_, cpuClip.active, hOrden, hSuma, mezcla(1, u.proj, sizeof(u.proj)), mezcla(1, u.view, sizeof(u.view)), mezcla(1, u.world, sizeof(u.world)),
 				mezcla(mezcla(1, u.vpScale, 12), u.vpOffset, 12), mezcla(1, u.xywh, sizeof(u.xywh)), mezcla(1, u.rasterOffset, 8), (u32)((u64)stvVs.d >> 32), (u32)stvVs.d, (u32)((u64)stvFs.d >> 32), (u32)stvFs.d,
-				gstate.isCullEnabled() ? 1 + gstate.getCullMode() : 0, (int)BatchTrianglesReversed());
+				gstate.isCullEnabled() ? 1 + gstate.getCullMode() : 0, (int)BatchTrianglesReversed(),
+				gstate.getDepthRangeMin(), gstate.getDepthRangeMax(), gstate.getViewportZCenter(), gstate.getViewportZScale());
 		}
 
 		int descCount = 5;
