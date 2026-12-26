@@ -1368,7 +1368,28 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 				// the first one's flags, so one crossing a Z plane after one that doesn't isn't clipped on the CPU.
 				_dbg_assert_((vertexType & GE_VTYPE_IDX_MASK) == GE_VTYPE_IDX_NONE);
 				const int maxVerts = Memory::MaxSizeAtAddress(gstate_c.vertexAddr) / decoder->VertexSize();
-				int commandsExecuted = drawEngineCommon_->ExtendNonIndexedPrim(src, stall, decoder, vertTypeID, clockwise, &bytesRead, isTriangle, flags, maxVerts);
+				// STV_EXTIENDE_CON_Z_v1 (2026-12-26): the merged draws' vertices are consecutive, so test them as one
+				// for the Z planes, and add what they need to the first one's flags. Without that, on GPUs without clip
+				// distances (Mali-G57 r40), a triangle crossing the near plane in a merged draw stayed unclipped: a
+				// black wedge flickering over the windshield in Midnight Club 3, in 18 of 40 frames.
+				ClipInfoFlags extFlags = flags;
+				if (!PASSES_CULLING && !gstate_c.Use(GPU_USE_CLIP_DISTANCE) && !(flags & ClipInfoFlags::CpuCull)) {
+					int extVerts = 0;
+					for (const u32_le *p = src; p < stall; p++) {
+						const u32 d = *p;
+						if ((d & 0xFFF80000) != 0x04000000 || IsTrianglePrim(static_cast<GEPrimitiveType>((d >> 16) & 7)) != isTriangle)
+							break;
+						extVerts += d & 0xFFFF;
+						if (extVerts >= maxVerts || extVerts >= VERTEX_BUFFER_MAX)
+							break;
+					}
+					extVerts = std::min(extVerts, std::min(maxVerts, (int)VERTEX_BUFFER_MAX));
+					ClipInfoFlags f{};
+					if (extVerts > 0 && drawEngineCommon_->TestBoundingBoxFast(gstate_c.cullMatrix, Memory::GetPointerUnchecked(gstate_c.vertexAddr), nullptr, extVerts, decoder, vertexType, &f, drawEngineCommon_->CpuCullSupported()) && !(f & ClipInfoFlags::FlatZ)) {
+						extFlags |= f & (ClipInfoFlags::CpuCull | ClipInfoFlags::SoftClipCull | ClipInfoFlags::MinMaxZDiscard | ClipInfoFlags::DepthClamp | ClipInfoFlags::DepthClampFragment);
+					}
+				}
+				int commandsExecuted = drawEngineCommon_->ExtendNonIndexedPrim(src, stall, decoder, vertTypeID, clockwise, &bytesRead, isTriangle, extFlags, maxVerts);
 				if (!commandsExecuted) {
 					goto bail;
 				}
