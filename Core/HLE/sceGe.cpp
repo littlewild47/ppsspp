@@ -103,13 +103,15 @@ static std::list<GeInterruptData> ge_pending_cb;
 // (Spider-Man 3). Si el juego ya no tiene que correr y la lista en curso esta entera (sin stall), se llama YA a su funcion
 // de fin; la contabilidad (COMPLETED, sacarla de la cola, despertar a ListSync/DrawSync) queda para el final real, que no la
 // vuelve a llamar. El dato que recibe la funcion esta al final de la lista: se usa el de la ultima vez que corrio la misma.
-// RIESGO: el juego puede reescribir memoria que la lista todavia lee. "pisadas" cuenta las listas que cambiaron en el medio.
+// RIESGO: el juego puede reescribir memoria que la lista todavia lee. "pisadas" cuenta las listas en que la parte que faltaba leer
+// al avisar cambio antes de que el hilo del GE llegara al final (lo mira el, al terminar).
 struct StvAvisoPrev { u16 token; u32 pc; };
 static std::map<u32, StvAvisoPrev> g_avisoPrev;   // por direccion de lista
 static int g_avisoEnCurso = -1;
 struct StvAvisada { bool si; u16 token; u32 pc; u32 ini; u64 hash; };
 static StvAvisada g_avisada[64];
 static u32 g_avisoN = 0, g_avisoFallos = 0, g_avisoPisadas = 0, g_avisoSinDato = 0;
+static u64 g_avisoFalta = 0;   // bytes de lista sin leer al avisar
 
 static void StvAvisoLimpiar() {
 	g_avisoEnCurso = -1;
@@ -215,8 +217,6 @@ public:
 				a.si = false;
 				if (a.token != dl->subIntrToken)
 					g_avisoFallos++;
-				if (a.hash != StvAvisoHash(a.ini, a.pc))
-					g_avisoPisadas++;
 			}
 			if (g_avisoPrev.size() > 256)
 				g_avisoPrev.clear();
@@ -532,6 +532,9 @@ bool __GeTriggerInterrupt(int listid, u32 pc, u64 atTicks) {
 	// nueva, igual que en la PSP real donde la interrupcion tambien llega
 	// despues de ejecutada la lista.
 	if (stvge::EnWorker()) {
+		const StvAvisada &a = g_avisada[listid & 63];   // STV_AVISO_v1, con g_muDL
+		if (a.si && a.hash != StvAvisoHash(a.ini, a.pc))
+			g_avisoPisadas++;
 		stvge::PostearInterrupt(listid, pc, atTicks);
 		return true;
 	}
@@ -565,7 +568,7 @@ bool __GeAdelantarAviso() {
 	static u32 llamadas = 0;
 #if PPSSPP_PLATFORM(ANDROID)
 	if (++llamadas % 600 == 0)
-		__android_log_print(ANDROID_LOG_INFO, "STV", "STV: avisos adelantados %u de %u dato_errado=%u pisadas=%u sin_dato=%u (STV_AVISO_v1, debug.stv.ge.aviso)", g_avisoN, llamadas, g_avisoFallos, g_avisoPisadas, g_avisoSinDato);
+		__android_log_print(ANDROID_LOG_INFO, "STV", "STV: avisos adelantados %u de %u dato_errado=%u pisadas=%u sin_dato=%u falta=%u B (STV_AVISO_v1, debug.stv.ge.aviso)", g_avisoN, llamadas, g_avisoFallos, g_avisoPisadas, g_avisoSinDato, (u32)(g_avisoFalta / std::max(1u, g_avisoN)));
 #endif
 	stvge::CandadoDL zonaDL("__GeAdelantarAviso");
 	if (g_avisoEnCurso >= 0 || !ge_pending_cb.empty() || stvge::HayTerminaciones())
@@ -579,7 +582,8 @@ bool __GeAdelantarAviso() {
 		g_avisoSinDato++;
 		return false;
 	}
-	g_avisada[dl->id] = StvAvisada{ true, it->second.token, it->second.pc, dl->startpc, StvAvisoHash(dl->startpc, it->second.pc) };
+	g_avisada[dl->id] = StvAvisada{ true, it->second.token, it->second.pc, dl->pc, StvAvisoHash(dl->pc, it->second.pc) };
+	g_avisoFalta += it->second.pc > dl->pc ? it->second.pc - dl->pc : 0;
 	g_avisoEnCurso = dl->id;
 	GeInterruptData intrdata;
 	intrdata.listid = dl->id;
