@@ -627,6 +627,37 @@ static std::atomic<uint64_t> g_ocioLlamadas{0};   // Idle con el worker activo
 static std::atomic<uint64_t> g_ocioEsperas{0};    // ...con un hilo en Draw/ListSync y pasada en vuelo: se espera
 static std::atomic<uint64_t> g_ocioSaltadas{0};   // ...sin ningun hilo esperando al GE: no se mira ni el candado
 
+// STV_OCIO_PAUSA_v1 (2026-12-26): el nivel 3 hace que el juego llegue a sus 60 cuadros, y si la consola no llega (en Spider-Man 3
+// una oleada de humo que cubre 45 pantallas por cuadro: es la GPU) el juego entero se pone lento, al 80 %. Con dos revisiones
+// seguidas bajo 54 (~1,1 s) se pausa: el juego vuelve a 30 cuadros al 100 %, y se reintenta a los ~2 s (el doble cada vez que
+// vuelve a caer enseguida, hasta ~17 s). Valvula: debug.stv.ocio.pausa (defecto 1).
+static bool g_totalPausa = false;
+static int g_totalBajas = 0, g_totalFaltan = 0, g_totalProx = 4, g_totalSano = 0;
+static uint32_t g_totalPausas = 0;
+static void RevisarOcioTotal() {
+	if (g_ocio != 3 || StvPropDef("debug.stv.ocio.pausa", 1) == 0) {
+		g_totalPausa = false;
+		g_totalBajas = 0;
+		return;
+	}
+	if (g_totalPausa) {
+		if (g_ocioVps >= kOcioArmar && --g_totalFaltan <= 0) {
+			g_totalPausa = false;
+			g_totalBajas = g_totalSano = 0;
+		}
+		return;
+	}
+	if (++g_totalSano == 16)
+		g_totalProx = 4;
+	g_totalBajas = g_ocioVps < 54.0 ? g_totalBajas + 1 : 0;
+	if (g_totalBajas >= 2) {
+		g_totalPausa = true;
+		g_totalPausas++;
+		g_totalFaltan = g_totalProx;
+		g_totalProx = std::min(g_totalProx * 2, 32);
+	}
+}
+
 static int ResolverOcio() {
 	const int defecto = PSP_CoreParameter().compat.flags().StvOcioTotal ? 3 : 1;  // por juego, desde el compat.ini
 	const char *e = getenv("STV_GE_OCIO");
@@ -960,7 +991,8 @@ void EsperarAntesDeOcio() {
 	// paga el worker (Spider-Man 3: 44 -> 46-48 VPS); esperar ahi lo borraba.
 	// Va PRIMERO y sin candado (listas del EmuThread): un juego que nunca
 	// espera al GE no toca g_muCola en ningun ocio.
-	if (g_ocio != 3 && !__GeHayHilosEsperando()) {
+	const bool total = g_ocio == 3 && !g_totalPausa;
+	if (!total && !__GeHayHilosEsperando()) {
 		g_ocioSaltadas.fetch_add(1, std::memory_order_relaxed);
 		return;
 	}
@@ -978,7 +1010,7 @@ void EsperarAntesDeOcio() {
 	static int cadaAviso = 0, aviso = 0;
 	if (cadaAviso++ % 256 == 0)
 		aviso = StvPropDef("debug.stv.ge.aviso", 1);
-	if (aviso != 0 && g_ocio == 3 && __GeAdelantarAviso()) {
+	if (aviso != 0 && total && __GeAdelantarAviso()) {
 		stvtraza::Anotar('A');
 		return;
 	}
@@ -1102,19 +1134,22 @@ void PorVblank() {
 				g_ocioArmadas++;
 			}
 		}
+		if (g_ocioT0.time_since_epoch().count() != 0)
+			RevisarOcioTotal();
 		g_ocioT0 = ahora;
 		// Testigo en los DOS estados: si ninguna linea "STV: ocio" aparece, la
 		// lib no lleva el parche (distinto de "la valvula esta en 0").
 		if (g_ocio != antes || ++g_ocioAnuncio >= kInvalAnuncioCada) {
 			g_ocioAnuncio = 0;
 			char b[288];
-			snprintf(b, sizeof(b), "STV: ocio %s holgura=%d vps=%.1f armadas=%llu desarmadas=%llu (debug.stv.ge.ocio) llamadas=%llu esperas=%llu saltadas=%llu (STV_GE_OCIO_v1 STV_GE_OCIO_BAJAS_v1)",
+			snprintf(b, sizeof(b), "STV: ocio %s holgura=%d vps=%.1f armadas=%llu desarmadas=%llu (debug.stv.ge.ocio) llamadas=%llu esperas=%llu saltadas=%llu pausas=%u%s (STV_GE_OCIO_v1 STV_GE_OCIO_BAJAS_v1)",
 				g_ocio == 0 ? "apagado" : (g_ocio == 2 ? "SIEMPRE" : (g_ocio == 3 ? "TOTAL" : "AUTO")),
 				g_ocioHolgura ? 1 : 0, g_ocioVps,
 				(unsigned long long)g_ocioArmadas, (unsigned long long)g_ocioDesarmadas,
 				(unsigned long long)g_ocioLlamadas.load(std::memory_order_relaxed),
 				(unsigned long long)g_ocioEsperas.load(std::memory_order_relaxed),
-				(unsigned long long)g_ocioSaltadas.load(std::memory_order_relaxed));
+				(unsigned long long)g_ocioSaltadas.load(std::memory_order_relaxed),
+				g_totalPausas, g_totalPausa ? " EN PAUSA" : "");
 			Emitir(b);
 		}
 	}
