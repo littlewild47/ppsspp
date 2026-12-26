@@ -632,6 +632,21 @@ static int ResolverOcio() {
 	return 1;
 }
 
+bool SolapeActivo() {
+	static int v = -1;   // solo lo consulta el worker
+	if (!EnWorker())
+		return false;
+	if (v < 0) {
+#if defined(__ANDROID__)
+		char prop[PROP_VALUE_MAX] = { 0 };
+		v = (__system_property_get("debug.stv.solape", prop) > 0 && prop[0]) ? (prop[0] != '0') : 1;
+#else
+		v = 1;
+#endif
+	}
+	return v != 0;
+}
+
 bool StallLibreActivo() {
 	static int v = -1;
 	if (v < 0) {
