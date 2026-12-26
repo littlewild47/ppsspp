@@ -758,6 +758,18 @@ void DrawEngineVulkan::Flush() {
 
 	CpuClip cpuClip = BeginCpuClip(useHWTransform);
 
+	static int stvZLogVisto = 0, stvZLogCuadro = -1, stvZLogN = 0, stvZLogMirado = -1;
+	if (gpuStats.totals.numFlips != stvZLogMirado) {
+		stvZLogMirado = gpuStats.totals.numFlips;
+		const int pedido = StvPropInt("debug.stv.zlog");
+		if (pedido && pedido != stvZLogVisto) { stvZLogVisto = pedido; stvZLogCuadro = stvZLogMirado + 1; stvZLogN = 0; STV_LOG("ZL inicio %d", pedido); }
+	}
+	const bool stvZLogActivo = stvZLogMirado == stvZLogCuadro;
+	const u8 *stvZVerts = nullptr;
+	if (stvZLogActivo && !useHWTransform) {
+		STV_LOG("ZL %d SOFT fb=%06x z=%d/%d/%d p=%d through=%d cl=%x", stvZLogN++, gstate.getFrameBufRawAddress(), gstate.isDepthTestEnabled(), gstate.getDepthTestFunction(), gstate.isDepthWriteEnabled(), (int)prim, gstate.isModeThrough(), (int)clipInfoFlags_);
+	}
+
 	if (useHWTransform) {
 		uint32_t vbOffset;
 
@@ -790,6 +802,7 @@ void DrawEngineVulkan::Flush() {
 			// Decode directly into the pushbuffer
 			u8 *dest = pushVertex_->Allocate(vertsToDecode * dec_->GetDecVtxFmt().stride, 4, &vbuf, &vbOffset);
 			DecodeVerts(dec_, dest);
+			stvZVerts = dest;
 		}
 
 		if (!cpuClip.active) {
@@ -891,6 +904,27 @@ void DrawEngineVulkan::Flush() {
 
 		dirtyUniforms_ |= shaderManager_->UpdateUniforms(framebufferManager_->UseBufferedRendering(), false);
 		UpdateUBOs();
+		if (stvZLogActivo) {
+			// STV_ZLOG_v1 (instrument): one line per hardware transformed draw of one frame, to compare the passes over a
+			// surface. Hashes: positions in drawing order, and what the vertex shader takes the position from.
+			const u8 *stvV = stvZVerts ? stvZVerts : (const u8 *)decoded_;
+			auto mezcla = [](u32 h, const void *p, size_t n) { const u8 *b = (const u8 *)p; for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 16777619u; return h; };
+			u32 hOrden = 2166136261u, hSuma = 0;
+			for (int i = 0; i < vertexCount; i++) {
+				const int v = useElements ? decIndex_[i] : i;
+				const u32 h1 = mezcla(2166136261u, stvV + v * cpuClip.fmt.stride + cpuClip.fmt.posoff, 12);
+				hOrden = (hOrden ^ h1) * 16777619u;
+				hSuma += h1;
+			}
+			const UB_VS_FS_Base &u = shaderManager_->StvUbBase();
+			VShaderID stvVs; FShaderID stvFs;
+			shaderManager_->GetShaderIDs(prim, dec_->VertexType(), &stvVs, &stvFs, pipelineState_, true, cpuClip.ShaderFlags(clipInfoFlags_));
+			STV_LOG("ZL %d fb=%06x z=%d/%d/%d p=%d n=%d e=%d nd=%d cl=%x cpu=%d hO=%08x hS=%08x P=%08x V=%08x W=%08x vp=%08x xy=%08x ro=%08x vs=%08x%08x fs=%08x%08x cull=%d rev=%d", stvZLogN++,
+				gstate.getFrameBufRawAddress(), gstate.isDepthTestEnabled(), gstate.getDepthTestFunction(), gstate.isDepthWriteEnabled(), (int)prim, vertexCount, useElements, numDrawVerts_,
+				(int)clipInfoFlags_, cpuClip.active, hOrden, hSuma, mezcla(1, u.proj, sizeof(u.proj)), mezcla(1, u.view, sizeof(u.view)), mezcla(1, u.world, sizeof(u.world)),
+				mezcla(mezcla(1, u.vpScale, 12), u.vpOffset, 12), mezcla(1, u.xywh, sizeof(u.xywh)), mezcla(1, u.rasterOffset, 8), (u32)((u64)stvVs.d >> 32), (u32)stvVs.d, (u32)((u64)stvFs.d >> 32), (u32)stvFs.d,
+				gstate.isCullEnabled() ? 1 + gstate.getCullMode() : 0, (int)BatchTrianglesReversed());
+		}
 
 		int descCount = 5;
 		int descSetIndex;

@@ -126,6 +126,7 @@ public:
 	bool IsLightDirty() { return true; }
 	bool IsBoneDirty() { return true; }
 
+	const UB_VS_FS_Base &StvUbBase() const { return uniforms_->ub_base; }
 	uint32_t PushBaseBuffer(VulkanPushPool *dest, VkBuffer *buf) const {
 		return dest->Push(&uniforms_->ub_base, BaseBufferSize(), uboAlignment_, buf);
 	}
