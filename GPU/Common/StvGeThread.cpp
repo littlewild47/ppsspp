@@ -625,11 +625,11 @@ static std::atomic<uint64_t> g_ocioSaltadas{0};   // ...sin ningun hilo esperand
 
 static int ResolverOcio() {
 	const char *e = getenv("STV_GE_OCIO");
-	if (e && *e) return (*e >= '0' && *e <= '2') ? *e - '0' : 1;
+	if (e && *e) return (*e >= '0' && *e <= '3') ? *e - '0' : 1;
 #if defined(__ANDROID__)
 	char prop[PROP_VALUE_MAX] = { 0 };
 	if (__system_property_get("debug.stv.ge.ocio", prop) > 0 && prop[0])
-		return (prop[0] >= '0' && prop[0] <= '2') ? prop[0] - '0' : 1;
+		return (prop[0] >= '0' && prop[0] <= '3') ? prop[0] - '0' : 1;
 #endif
 	return 1;
 }
@@ -952,7 +952,7 @@ void EsperarAntesDeOcio() {
 	// paga el worker (Spider-Man 3: 44 -> 46-48 VPS); esperar ahi lo borraba.
 	// Va PRIMERO y sin candado (listas del EmuThread): un juego que nunca
 	// espera al GE no toca g_muCola en ningun ocio.
-	if (!__GeHayHilosEsperando()) {
+	if (g_ocio != 3 && !__GeHayHilosEsperando()) {
 		g_ocioSaltadas.fetch_add(1, std::memory_order_relaxed);
 		return;
 	}
