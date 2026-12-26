@@ -36,6 +36,7 @@
 #include "Core/HLE/sceGe.h"
 #include "Core/MIPS/MIPS.h"
 #include "GPU/Common/StvGeThread.h"
+#include "Common/StvProp.h"
 #include "GPU/GPU.h"
 #include "GPU/GPUCommon.h"
 
@@ -535,6 +536,7 @@ void CederEnFronteraDeLista() {
 
 
 static std::atomic<uint64_t> g_cesionesCmd{0};
+static std::atomic<uint64_t> g_entregasVencidas{0};   // STV_CEDER_ENTREGA_v1: el que esperaba no llego a tomarlo en 500 us
 // Un cero sin explicacion no es un dato: se cuenta CUAL guarda freno.
 static std::atomic<uint64_t> g_ccMiro{0}, g_ccNoWorker{0}, g_ccAnidado{0}, g_ccNadieEspera{0};
 static int g_cederCmd = 0;
@@ -676,7 +678,21 @@ void CederEnComando() {
 		return;
 	}
 	g_lockPasada->unlock();
+	// STV_CEDER_ENTREGA_v1 (2026-12-26): con un solo yield, el worker retomaba el candado antes de que el EmuThread
+	// despertara del futex: ~40 cesiones por cuadro en Spider-Man 3 y 5 ms de espera en cand_encola igual. Se espera a que
+	// lo haya tomado (baja su marca con el candado ya en la mano), con tope. Valvula debug.stv.ceder.entrega (defecto 1).
+	static const bool entrega = StvPropDef("debug.stv.ceder.entrega", 1) != 0;
 	std::this_thread::yield();
+	if (entrega) {
+		const auto limite = std::chrono::steady_clock::now() + std::chrono::microseconds(500);
+		while (g_esperandoEncola.load(std::memory_order_acquire) != 0 || (cederStall != 0 && g_esperandoStall.load(std::memory_order_acquire) != 0)) {
+			if (std::chrono::steady_clock::now() >= limite) {
+				g_entregasVencidas.fetch_add(1, std::memory_order_relaxed);
+				break;
+			}
+			std::this_thread::yield();
+		}
+	}
 	g_lockPasada->lock();
 	g_cesionesCmd.fetch_add(1, std::memory_order_relaxed);
 }
@@ -1117,7 +1133,7 @@ void PorVblank() {
 			const char *sChoque = g_choqueSitio.load(std::memory_order_relaxed);
 			const char *sDuenio = g_choqueDueñoSitio.load(std::memory_order_relaxed);
 			snprintf(b, sizeof(b),
-				"STV: dl stallLibre=%llu/aplic=%llu ciclos=%llu intrEnd=%llu compl=%llu pop=%llu conGpu=%llu fino=%d limpDif=%llu limpDir=%llu cesCmd=%llu/miro=%llu/noW=%llu/anid=%llu/nadie=%llu entradas=%llu COLISIONES=%llu pico=%d dentro=%d ultima: tid=%d en %s CHOCO contra %s",
+				"STV: dl stallLibre=%llu/aplic=%llu ciclos=%llu intrEnd=%llu compl=%llu pop=%llu conGpu=%llu fino=%d limpDif=%llu limpDir=%llu cesCmd=%llu/venc=%llu/miro=%llu/noW=%llu/anid=%llu/nadie=%llu entradas=%llu COLISIONES=%llu pico=%d dentro=%d ultima: tid=%d en %s CHOCO contra %s",
 				(unsigned long long)g_stallLibres.load(std::memory_order_relaxed), (unsigned long long)g_stallAplicados.load(std::memory_order_relaxed),
 				(unsigned long long)g_ciclos.load(std::memory_order_relaxed),
 				(unsigned long long)g_intrEndTotal.load(std::memory_order_relaxed),
@@ -1128,6 +1144,7 @@ void PorVblank() {
 				(unsigned long long)g_limpiezasDiferidas.load(std::memory_order_relaxed),
 				(unsigned long long)g_limpiezasDirectas.load(std::memory_order_relaxed),
 				(unsigned long long)g_cesionesCmd.load(std::memory_order_relaxed),
+				(unsigned long long)g_entregasVencidas.load(std::memory_order_relaxed),
 				(unsigned long long)g_ccMiro.load(std::memory_order_relaxed),
 				(unsigned long long)g_ccNoWorker.load(std::memory_order_relaxed),
 				(unsigned long long)g_ccAnidado.load(std::memory_order_relaxed),
