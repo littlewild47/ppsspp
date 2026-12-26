@@ -371,9 +371,7 @@ bool GPUCommon::BusyDrawing() {
 	// CONTINUE one, which the GE doesn't wait for.  sceGeSaveContext works fine from those.
 	if (interruptRunning) {
 		const bool continueSignal = gpuState == GPUSTATE_INTERRUPT && currentList && currentList->signal == PSP_GE_SIGNAL_HANDLER_CONTINUE;
-		// STV_SOLAPE_v1: durante el aviso de una lista puede estar corriendo la siguiente.
-		const bool otraCorriendo = currentList && currentList->state == PSP_GE_DL_STATE_RUNNING && !currentList->pendingInterrupt;
-		if (!continueSignal && !otraCorriendo)
+		if (!continueSignal)
 			return false;
 	}
 
@@ -1202,11 +1200,7 @@ DLResult GPUCommon::ProcessDLQueue() {
 
 		switch (gpuState) {
 		case GPUSTATE_DONE:
-			// STV_SOLAPE_v1 (2026-12-26): con la lista en el worker, la siguiente arranca ya, sin esperar a que el
-			// EmuThread llegue al tick del aviso y lo atienda. Es lo que hacia PPSSPP hasta 1.20.4 y es lo que paga el
-			// hilo del GE: con la regla de 2.0 los dos hilos se turnan en vez de solaparse, cada nucleo queda a medias
-			// y el gobernador le baja el reloj (Midnight Club 3: 53-57 VPS contra 59,9 con el hilo apagado).
-			if (list.pendingInterrupt && !stvge::SolapeActivo()) {
+			if (list.pendingInterrupt) {
 				// The list stays at the head of the queue until its finish callback has run, and the next
 				// list isn't started before that.  InterruptEnd() takes it off the queue.
 				if (dlQueue.size() == 1) {
@@ -1574,14 +1568,6 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
 				// and draw sync, busy time) is timed from here.
 				const u64 doneTicks = startingTicks + cyclesExecuted;
 				cyclesExecuted += (int)(__DisplayPaceFrameEnd(paceListStartTicks_, doneTicks) - doneTicks);
-			}
-
-			// STV_SOLAPE_v1: ver ProcessDLQueue. La lista sale de la cola en el acto, asi que el contexto se repone aca
-			// (como hasta 1.20.4) y no despues del aviso, que ya encontraria a la siguiente corriendo.
-			if (stvge::SolapeActivo() && currentList->interruptsEnabled && currentList->started && currentList->context.IsValid()) {
-				gstate.Restore(currentList->context);
-				ReapplyGfxState();
-				currentList->started = false;
 			}
 
 			if (currentList->interruptsEnabled && __GeTriggerInterrupt(currentList->id, currentList->pc, startingTicks + cyclesExecuted)) {
@@ -2310,21 +2296,12 @@ void GPUCommon::InterruptStart(int listid) {
 }
 
 void GPUCommon::InterruptEnd(int listid) {
-	// STV_GE_THREAD_v1: el candado grueso hace falta solo si hay que restaurar contexto (gstate.Restore) o tocar la
-	// cola. Con STV_SOLAPE_v1 la lista ya salio de la cola al terminar y el worker puede estar corriendo otra: ahi
-	// esto es pura contabilidad, y esperar al worker costaba 3 ms por cuadro. Se decide con el fino, se SUELTA, y
-	// recien entonces se toma el grueso (nunca grueso teniendo fino). Una lista que esta en la cola con el aviso
-	// pendiente frena a ProcessDLQueue, o sea que entre las dos tomas nadie la mueve.
-	bool enCola, necesitaGrueso;
-	{
-		stvge::CandadoDL zonaMirar("InterruptEnd::mirar");
-		const DisplayList &d = dls[listid];
-		enCola = std::find(dlQueue.begin(), dlQueue.end(), listid) != dlQueue.end();
-		necesitaGrueso = enCola || (d.started && d.context.IsValid());
-	}
-	std::optional<stvge::CandadoGe> candadoGe;
-	if (necesitaGrueso)
-		candadoGe.emplace(stvmed::R_CAND_INTERRUPT);
+	// STV_GE_THREAD_v1: toca dls[], la cola, currentList y puede restaurar contexto (gstate.Restore), asi que va con el
+	// candado grueso. Hasta 1.20.4 el worker podia estar corriendo OTRA lista aca y esperarlo costaba 3 ms por cuadro
+	// (de ahi la limpieza diferida que habia). En 2.0 nada corre mientras una interrupcion esta pendiente
+	// (list.pendingInterrupt detiene ProcessDLQueue), o sea que el worker esta ocioso y el candado esta libre.
+	// Diferir la limpieza ahora seria un error: la lista quedaria en la cola con pendingInterrupt ya en false.
+	stvge::CandadoGe candadoGe(stvmed::R_CAND_INTERRUPT);
 	stvge::CandadoDL zonaDL("InterruptEnd");   // contabilidad de listas
 	interruptRunning = false;
 	isbreak = false;
@@ -2337,7 +2314,7 @@ void GPUCommon::InterruptEnd(int listid) {
 			ReapplyGfxState();
 		}
 		// Make sure the list isn't still queued since it's now completed.
-		if (enCola && !dlQueue.empty()) {
+		if (!dlQueue.empty()) {
 			if (listid == dlQueue.front())
 				PopDLQueue();
 			else
@@ -2346,8 +2323,7 @@ void GPUCommon::InterruptEnd(int listid) {
 
 		// If that was the last list, threads in sceGeDrawSync are woken before the ones waiting for this list.
 		// Not for a list sceGeBreak(1) has reset though, that doesn't wake anyone.
-		// STV_SOLAPE_v1: fuera de la cola, el fin del dibujo lo avisa ProcessDLQueue en su tick (GPU_SYNC_DRAW).
-		if (enCola && dlQueue.empty() && dl.state == PSP_GE_DL_STATE_COMPLETED) {
+		if (dlQueue.empty() && dl.state == PSP_GE_DL_STATE_COMPLETED) {
 			bool wokeThreads = __GeTriggerWait(GPU_SYNC_DRAW, 1);
 			SyncEnd(GPU_SYNC_DRAW, 1, wokeThreads);
 		}

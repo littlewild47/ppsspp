@@ -492,9 +492,6 @@ inline std::atomic<uint64_t> g_stallPend[kStvMaxListas];
 inline std::atomic<uint32_t> g_stallGen[kStvMaxListas];
 inline std::atomic<uint64_t> g_stallLibres{0}, g_stallAplicados{0};
 bool StallLibreActivo();
-// STV_SOLAPE_v1: la lista que esta corriendo va en el worker y las siguientes arrancan sin esperar a que se atienda el
-// aviso de fin de la anterior (ver ProcessDLQueue). debug.stv.solape=0 = la regla de 2.0.
-bool SolapeActivo();
 // Devuelve true si habia un pendiente valido y lo aplico en *stall.
 inline bool AplicarStallPendiente(int id, uint32_t *stall) {
 	if (id < 0 || id >= kStvMaxListas) return false;
