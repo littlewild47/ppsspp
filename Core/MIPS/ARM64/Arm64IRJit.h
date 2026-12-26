@@ -77,19 +77,12 @@ private:
 	// Calls the multi-dot routine for terms terms, keeping the guest state in the registers it clobbers.
 	void CallVfpuMultiDot(int terms);
 	// STV_DOT_RAPIDO_v1: q0 = suma de q(i) * v[i], en linea.
-	bool stvRetorno_ = false;
-	const u8 *stvSalidaPorReg_ = nullptr;
 	void EmitStvMultiDot(int terms, Arm64Gen::ARM64Reg v);
 
 	// Note: destroys SCRATCH1.
 	void FlushAll();
 
 	void WriteConstExit(uint32_t pc);
-	// STV_RETORNO_v1
-	bool StvEsRetorno(IRReg reg) const;
-	bool StvDirRetorno(uint32_t *ra) const;
-	const u8 *StvAnotarLlamada(uint32_t ra);
-	void StvCerrarLlamada(const u8 *adr, uint32_t ra);
 	void OverwriteExit(int srcOffset, int len, int block_num) override;
 
 	void CompIR_Arith(IRInst inst) override;

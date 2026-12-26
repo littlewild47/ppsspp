@@ -75,7 +75,7 @@ struct IRNativeBlock {
 	int checkedOffset = 0;
 	// The exits that can link to another block: one per conditional branch the frontend compiles on
 	// past, and two at the end. Any more (a debugging feature might make them) go to the dispatcher.
-	static constexpr int MAX_EXITS = IR_MAX_CONTINUED_BRANCHES + 3;  // STV_RETORNO_v1: one more, the return
+	static constexpr int MAX_EXITS = IR_MAX_CONTINUED_BRANCHES + 2;
 	IRNativeBlockExit exits[MAX_EXITS];
 	int numExits = 0;
 	// Code offset of each IR instruction, only kept when profiling.

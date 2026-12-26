@@ -21,7 +21,6 @@
 
 #include "Common/Log.h"
 #include "Core/CoreTiming.h"
-#include "Common/StvProp.h"
 #include "Core/MemMap.h"
 #include "Core/MIPS/ARM64/Arm64VfpuDot.h"
 #include "Core/MIPS/ARM64/Arm64IRJit.h"
@@ -77,12 +76,6 @@ void Arm64JitBackend::GenerateFixedCode(MIPSState *mipsState) {
 			stvDotRapido_ = atoi(v) != 0;
 		__android_log_print(ANDROID_LOG_INFO, "STV", "STV: dot %s (STV_DOT_RAPIDO_v1, debug.stv.dot)", stvDotRapido_ ? "RAPIDO" : "exacto");
 	}
-#endif
-	// STV_RETORNO_v1: ver Arm64IRCompBranch.cpp. Valvula debug.stv.retorno (defecto 1), se lee al arrancar el juego.
-	stvRetorno_ = jo.useStaticAlloc && StvPropDef("debug.stv.retorno", 1) != 0;
-	memset(mipsState->stvRetorno, 0xFF, sizeof(mipsState->stvRetorno));
-#if PPSSPP_PLATFORM(ANDROID)
-	__android_log_print(ANDROID_LOG_INFO, "STV", "STV: retorno %d (STV_RETORNO_v1, debug.stv.retorno)", (int)stvRetorno_);
 #endif
 	// This will be used as a writable scratch area, always 32-bit accessible.
 	const u8 *start = AlignCodePage();
@@ -289,21 +282,6 @@ void Arm64JitBackend::GenerateFixedCode(MIPSState *mipsState) {
 
 	dispatcherUnwind.EpilogRet(GetCodePtr());
 	RET();
-
-	// STV_RETORNO_v1: a donde va un retorno que no acerto la tabla, con el PC en SCRATCH1.
-	stvSalidaPorReg_ = GetCodePtr();
-	{
-		MovToPC(SCRATCH1);
-		TBNZ(DOWNCOUNTREG, 31, hooks_.dispatcher);
-		ANDI2R(SCRATCH1, SCRATCH1, Memory::BLOCK_SHADOW_ENTRY_MASK);
-		MOVP2R(SCRATCH2_64, mipsState->space->blockShadow);
-		LDR(SCRATCH1, SCRATCH2_64, SCRATCH1_64);
-		FixupBranch hay = CBNZ(SCRATCH1);
-		B(dispatcherNoCheck_);
-		SetJumpTarget(hay);
-		ADD(SCRATCH1_64, JITBASEREG, SCRATCH1_64);
-		BR(SCRATCH1_64);
-	}
 
 	hooks_.crashHandler = GetCodePtr();
 	MOVP2R(SCRATCH1_64, &coreState);

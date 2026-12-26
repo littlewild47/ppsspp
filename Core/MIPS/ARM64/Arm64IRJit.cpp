@@ -151,7 +151,6 @@ bool Arm64JitBackend::CompileBlock(int block_num, u32 startPC, const IRInst *ins
 		case IROp::Vec4VfpuCross:
 		// The jump to a register looks up the block itself.
 		case IROp::ExitToReg:
-		case IROp::ExitToConst:  // STV_RETORNO_v1
 			sizeEstimate += 96;
 			break;
 		// The range check and the call-out for hardware registers.
@@ -471,15 +470,11 @@ void Arm64JitBackend::ClearAllBlocks() {
 	const size_t end = ClearCodeSpace(jitStartOffset_);
 	// Whatever was pending is in there.
 	numPendingFlushes_ = 0;
-	if (mips_)
-		memset(mips_->stvRetorno, 0xFF, sizeof(mips_->stvRetorno));  // STV_RETORNO_v1
 	FlushIcacheSection(region + jitStartOffset_, region + end);
 	EraseAllLinks(-1);
 }
 
 void Arm64JitBackend::InvalidateBlock(int block_num) {
-	if (mips_)
-		memset(mips_->stvRetorno, 0xFF, sizeof(mips_->stvRetorno));  // STV_RETORNO_v1
 	const IRNativeBlock *nativeBlock = GetNativeBlock(block_num);
 	int offset = nativeBlock->entryOffset;
 	u8 *writable = GetWritablePtrFromCodePtr(GetBasePtr()) + offset;

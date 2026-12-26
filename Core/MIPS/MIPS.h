@@ -282,12 +282,6 @@ public:
 	alignas(16) float vfpuMultiDotArgs[20];
 	alignas(16) float vfpuMultiDotResult[4];
 
-	// STV_RETORNO_v1 (ARM64 JIT): where to go back to after a call, by stack pointer. A hit is only a shortcut for the
-	// block shadow lookup, so it can be dropped at any time (all ones, which no return address is). Not savestated.
-	struct StvRetorno { u32 ra; u32 pad; u64 host; };
-	static constexpr int STV_RETORNOS = 64;
-	alignas(64) StvRetorno stvRetorno[STV_RETORNOS];
-
 	static const u32 FCR0_VALUE = 0x00003351;
 
 #if PPSSPP_ARCH(X86) || PPSSPP_ARCH(AMD64)
