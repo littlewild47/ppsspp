@@ -34,6 +34,7 @@
 #include "Core/Config.h"
 #include "Core/CoreTiming.h"
 #include "Core/HLE/sceGe.h"
+#include "Core/MIPS/MIPS.h"
 #include "GPU/Common/StvGeThread.h"
 #include "GPU/GPU.h"
 #include "GPU/GPUCommon.h"

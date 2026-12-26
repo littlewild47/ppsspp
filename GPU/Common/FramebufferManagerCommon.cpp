@@ -1362,7 +1362,6 @@ bool FramebufferManagerCommon::StvFusionarLuz(VirtualFramebuffer *tex) {
 	A->colorBindSeq = GetBindSeqCount();
 	DiscardFramebufferCopy();
 	textureCache_->ForgetLastTexture();
-	shaderManager_->DirtyLastShader();
 	gstate_c.Dirty(DIRTY_VIEWPORTSCISSOR_STATE | DIRTY_BLEND_STATE | DIRTY_RASTER_STATE | DIRTY_DEPTHSTENCIL_STATE | DIRTY_TEXTURE_IMAGE);
 	nHechas++;
 	return true;
@@ -1996,7 +1995,6 @@ bool FramebufferManagerCommon::BindFramebufferAsColorTexture(int stage, VirtualF
 							false, framebuffer->renderScaleFactor, Get2DPipeline(DRAW2D_COPY_COLOR), "STVAlternaSync");
 					}
 					draw_->Invalidate(InvalidationFlags::CACHED_RENDER_STATE);  // como RebindFramebuffer
-					shaderManager_->DirtyLastShader();
 					draw_->StvSucioLimpiar(a);
 					draw_->StvSucioLimpiar(b);
 					framebuffer->fbo = b;

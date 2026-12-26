@@ -74,8 +74,6 @@
 #include "GPU/GPU.h"
 #include "GPU/Common/StvGeThread.h"  // STV_GE_THREAD_v1
 #include "GPU/GPUState.h"
-#include "GPU/Common/GPUDebugInterface.h"  // STV_GEDUMP_v1
-#include "GPU/Debugger/Record.h"           // STV_GEDUMP_v1
 #include "Common/File/Path.h"
 #include "GPU/GPUCommon.h"
 #include "GPU/Common/FramebufferManagerCommon.h"
@@ -866,9 +864,9 @@ static void StvVpsPorVblank() {
 		static int ultimo = 0;
 		char g[PROP_VALUE_MAX] = {0};
 		int n = (__system_property_get("debug.stv.gedump", g) > 0) ? atoi(g) : 0;
-		if (n != 0 && n != ultimo && gpuDebug) {
+		if (n != 0 && n != ultimo && gpu) {
 			ultimo = n;
-			bool ok = gpuDebug->GetRecorder()->RecordNextFrame([](const Path &ruta) {
+			bool ok = gpu->GetRecorder()->RecordNextFrame([](const Path &ruta) {
 				ERROR_LOG(Log::sceDisplay, "STVGEDUMP: escrito %s", ruta.c_str());
 			});
 			ERROR_LOG(Log::sceDisplay, "STVGEDUMP: pedido %d -> %s", n, ok ? "grabando el cuadro siguiente" : "NO se pudo (ya grabando?)");

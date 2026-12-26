@@ -19,6 +19,7 @@
 #include <functional>
 
 #include "Common/Profiler/Profiler.h"
+#include "Common/Math/CrossSIMD.h"
 #include "Common/GPU/Vulkan/VulkanRenderManager.h"
 
 #include "Common/Log.h"

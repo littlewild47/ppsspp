@@ -495,7 +495,6 @@ void Core_RunLoopUntil(u64 globalticks) {
 			coreState = CORE_RUNNING_CPU;
 			break;
 		}
-		}
 	}
 }
 

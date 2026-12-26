@@ -307,7 +307,7 @@ static void StvGrabadoraCargar(const std::string &prefijo, int ranura, int armad
 	stvGrabModo = armado;
 	ERROR_LOG(Log::sceCtrl, "STVGRAB: armado %s ranura %d (%s)", armado == STVGRAB_ARMADO_GRABAR ? "grabar" : "reproducir",
 		ranura + 1, stvGrabRuta.c_str());
-	SaveState::LoadSlot(prefijo, ranura, [](SaveState::Status status, std::string_view msg) {
+	SaveState::LoadSlot(prefijo, ranura, [](SaveState::Status status, std::string_view, std::string_view) {
 		if (status == SaveState::Status::FAILURE) {
 			stvGrabModo = STVGRAB_NADA;
 			ERROR_LOG(Log::sceCtrl, "STVGRAB: la ranura no cargo; nada armado");
