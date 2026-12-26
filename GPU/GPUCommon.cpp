@@ -2810,7 +2810,6 @@ bool GPUCommon::PerformMemoryCopy(u32 dest, u32 src, int size, GPUCopyFlag flags
 	// EmuThread; el plano no las listo pero son entradas a territorio GPU
 	// igual que las syscalls sceGe — mismo candado (idem los tres Perform de
 	// abajo; Readback/WriteColor delegan en este).
-	{ static u32 tz = 0; if (stvtraza::g_on || ++tz % 200 == 0) __android_log_print(ANDROID_LOG_INFO, "STV", "MOP copy %08x <- %08x %d f=%d ra=%08x col=%d%d", dest, src, size, (int)flags, currentMIPS->r[31], framebufferManager_->MayIntersectFramebufferColor(src), framebufferManager_->MayIntersectFramebufferColor(dest)); }
 	stvge::CandadoGe candadoGe(stvmed::R_CAND_MEMOP);
 	if (size == 0) {
 		_dbg_assert_msg_(false, "Zero-sized PerformMemoryCopy: %08x -> %08x, size %d (flag: %d)", src, dest, size, (int)flags);
@@ -2861,7 +2860,6 @@ bool GPUCommon::PerformMemoryCopy(u32 dest, u32 src, int size, GPUCopyFlag flags
 
 bool GPUCommon::PerformMemorySet(u32 dest, u8 v, int size) {
 	PROFILE_THIS_SCOPE("gpu_memset");
-	{ static u32 tz = 0; if (stvtraza::g_on || ++tz % 200 == 0) __android_log_print(ANDROID_LOG_INFO, "STV", "MOP set %08x %d", dest, size); }
 	stvge::CandadoGe candadoGe(stvmed::R_CAND_MEMOP);  // STV_GE_THREAD_v1
 	if (size == 0) {
 		_dbg_assert_msg_(false, "Zero-sized PerformMemorySet: %08x, value %02x, size %d", dest, v, size);
