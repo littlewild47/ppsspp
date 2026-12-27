@@ -533,6 +533,10 @@ void Drenar();
 void EsperarIdle();
 // STV_CONSULTA_v1: hay una pasada en vuelo o una orden sin atender.
 bool PasadaEnVuelo();
+// La lista contestada antes de tiempo (id, -1 = ninguna) y las valvulas de prueba. Las escribe solo el EmuThread.
+inline int g_consultaId = -1;
+inline std::atomic<int> g_consultaEstres{0};   // debug.stv.consulta.estres=us: demora cada pasada (provoca el peor orden)
+inline int g_consultaOcio = 1;                 // debug.stv.consulta.ocio
 
 // EsperarIdle + Drenar. La frontera segura completa: despues de esto no hay
 // pasada en vuelo ni terminacion sin materializar. Solo desde el EmuThread
