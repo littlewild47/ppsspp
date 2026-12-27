@@ -109,12 +109,14 @@ void GPUCommon::EndHostFrame() {
 	}
 }
 
+static void stvConsultaReset();   // STV_CONSULTA_v1
 void GPUCommon::Reinitialize() {
 	// STV_GE_THREAD_v1: sceKernelModule llama esto con el juego en marcha
 	// (reboot de modulo); el memset de dls[] bajo una pasada en vuelo seria
 	// fatal. La barrera espera al worker y materializa lo pendiente.
 	stvge::Barrera();
 	stvge::CandadoGe candadoGe;
+	stvConsultaReset();
 
 	memset(dls, 0, sizeof(dls));
 	for (int i = 0; i < DisplayListMaxCount; ++i) {
@@ -461,7 +463,84 @@ u32 GPUCommon::DrawSync(int mode) {
 	return PSP_GE_LIST_DRAWING;
 }
 
+// --- STV_CONSULTA_v1 (2026-12-27, Driver 76) ---------------------------------
+// El juego entrega la lista, arma el cuadro siguiente en ~5 ms y consulta ListSync(1) ~700 veces hasta que termina; recien
+// ahi cierra el cuadro (~4 ms). Cada consulta esperaba el candado de TODA la pasada: los dos hilos quedaban en fila (16-19 ms).
+// Con la bandera por juego StvConsultaLibre se contesta COMPLETED con la pasada en vuelo, si en tiempo emulado ya pasaron
+// kConsultaUs, y la espera real va antes de la lista siguiente (EnqueueList), cuando el juego volveria a escribir el bufer.
+// El flip ya espera solo la pasada (candado de SetDisplayFramebuffer). A lo sumo UNA lista contestada antes. Solo EmuThread.
+// Valvula: debug.stv.consulta 0 = no, 1 = segun el juego (defecto), 2 = ademas compara la memoria de la lista (testigo).
+static constexpr int kConsultaUs = 5000;
+static int g_consultaId = -1, g_consultaValvula = 1;
+static u64 g_consultaTick[64];
+static u32 g_consultaN = 0, g_consultaEsperas = 0, g_consultaCortas = 0, g_consultaPisadas = 0;
+static std::vector<u8> g_consultaFoto;
+static u32 g_consultaFotoIni = 0;
+
+static void stvConsultaReset() {
+	g_consultaId = -1;
+	g_consultaFoto.clear();
+	memset(g_consultaTick, 0, sizeof(g_consultaTick));
+}
+
+static bool ConsultaAdelantada(const DisplayList &dl, int listid) {
+	if (g_consultaId == listid)
+		return true;
+	if (g_consultaValvula == 0 || g_consultaId >= 0 || listid >= 64 || !PSP_CoreParameter().compat.flags().StvConsultaLibre)
+		return false;
+	if (CoreTiming::GetTicks(currentMIPS) - g_consultaTick[listid] < (u64)usToCycles(kConsultaUs))
+		return false;
+	{
+		stvge::CandadoDL zonaDL("ConsultaAdelantada");
+		if (dl.state != PSP_GE_DL_STATE_RUNNING || dl.pendingInterrupt || dl.pc == dl.startpc)
+			return false;
+	}
+	if (!stvge::PasadaEnVuelo())
+		return false;
+	g_consultaId = listid;
+	if (g_consultaValvula == 2 && Memory::IsValidRange(dl.startpc, 0x3A000)) {
+		g_consultaFotoIni = dl.startpc;
+		g_consultaFoto.assign(Memory::GetPointerUnchecked(dl.startpc), Memory::GetPointerUnchecked(dl.startpc) + 0x3A000);
+	}
+	g_consultaN++;
+	return true;
+}
+
+// Antes de una lista nueva: la contestada antes tiene que haber terminado de dibujar de verdad.
+static void ConsultaCerrar(const DisplayList *dls) {
+	static u32 cada = 0;
+	if (cada++ % 256 == 0) {
+		g_consultaValvula = StvPropDef("debug.stv.consulta", 1);
+		if (g_consultaN)
+			STV_LOG("STV: consultas adelantadas=%u esperas=%u sin_terminar=%u pisadas=%u (STV_CONSULTA_v1, debug.stv.consulta)", g_consultaN, g_consultaEsperas, g_consultaCortas, g_consultaPisadas);
+	}
+	if (g_consultaId < 0)
+		return;
+	if (stvge::PasadaEnVuelo()) {
+		g_consultaEsperas++;
+		stvmed::Cronometro c(stvmed::R_GE_SYNC);
+		stvge::EsperarIdle();
+	}
+	const DisplayList &dl = dls[g_consultaId];
+	if (dl.state == PSP_GE_DL_STATE_RUNNING && dl.stall != 0 && dl.stall - dl.pc > 0x20)
+		g_consultaCortas++;   // el hilo paro a mitad de lista (una senal): queda dibujo sin hacer
+	if (!g_consultaFoto.empty()) {
+		const u8 *m = Memory::GetPointerUnchecked(g_consultaFotoIni);
+		u32 n = 0, lo = 0, hi = 0;
+		for (u32 i = 0; i < (u32)g_consultaFoto.size(); i += 4)
+			if (memcmp(m + i, &g_consultaFoto[i], 4)) { if (!n++) lo = i; hi = i; }
+		if (n) {
+			if (g_consultaPisadas++ % 32 == 0)
+				STV_LOG("STV: consulta PISADA lista %08x stall=%08x: %u palabras, +%x..+%x", g_consultaFotoIni, dl.stall, n, lo, hi);
+		}
+		g_consultaFoto.clear();
+	}
+	g_consultaId = -1;
+}
+
 int GPUCommon::ListSync(int listid, int mode) {
+	if (mode == 1 && listid >= 0 && listid < DisplayListMaxCount && ConsultaAdelantada(dls[listid], listid))
+		return PSP_GE_LIST_COMPLETED;
 	// STV_GE_THREAD_v1: mismo esquema que DrawSync — mode=0 espera worker idle
 	// (no "lista completada": una lista stalleada deja al worker idle sin
 	// completarse y ahi el camino original de waitUntilTicks duerme al hilo
@@ -611,6 +690,7 @@ u32 GPUCommon::EnqueueList(u32 listpc, u32 stall, int subIntrBase, PSPPointer<Ps
 	// Se publica que ESTE camino esta esperando, para que el worker pueda ceder
 	// a mitad de lista. Solo por este: es el unico auditado que no toca estado
 	// de GPU. Ver CederEnComando en StvGeThread.h.
+	ConsultaCerrar(dls);   // STV_CONSULTA_v1
 	stvtraza::Anotar('Q', listpc);
 	stvge::g_esperandoEncola.fetch_add(1, std::memory_order_relaxed);
 	stvge::CandadoGe candadoGe(stvmed::R_CAND_ENCOLA);  // STV_MEDIDOR_ESPERAS_v1
@@ -690,6 +770,7 @@ u32 GPUCommon::EnqueueList(u32 listpc, u32 stall, int subIntrBase, PSPPointer<Ps
 	DisplayList &dl = dls[id];
 	dl.id = id;
 	dl.startpc = listpc & 0x0FFFFFFF;
+	g_consultaTick[id & 63] = currentTicks;   // STV_CONSULTA_v1
 	dl.pc = listpc & 0x0FFFFFFF;
 	dl.stall = stall & 0x0FFFFFFF;
 	if (id < stvge::kStvMaxListas) {   // STV_STALL_LIBRE_v1: lista nueva en el slot -> pendientes viejos invalidos
@@ -2149,6 +2230,7 @@ void GPUCommon::DoState(PointerWrap &p) {
 	// completo. Cubre a todos los callers (el unico real es __DisplayDoState).
 	stvge::Barrera();
 	stvge::CandadoGe candadoGe;
+	stvConsultaReset();
 	// STV_STALL_LIBRE_v1: ningun limite pendiente queda afuera del savestate (al guardar se aplica;
 	// al cargar, los pendientes viejos no valen para el estado nuevo).
 	for (int i = 0; i < DisplayListMaxCount && i < stvge::kStvMaxListas; i++) {

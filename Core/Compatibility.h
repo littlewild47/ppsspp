@@ -81,6 +81,7 @@ struct CompatFlags {
 	bool ClearMeshIgnoresAlpha;   // STV: el clear por malla de triangulos puede pisar el alpha (el juego no lo usa)
 	bool StvDotExacto;     // STV_DOT_RAPIDO_v1: el juego se queda con el producto escalar VFPU exacto
 	bool StvReloj444;     // STV_RELOJ_AUTO_v1: con el reloj de la PSP en Auto, 444 MHz
+	bool StvConsultaLibre; // STV_CONSULTA_v1: ListSync en modo consulta no espera la pasada del GE
 	bool StvOcioTotal;     // STV_GE_OCIO_v1 nivel 3: esperar la pasada del GE en todo ocio
 	bool StvZCompartido;   // STV_ZCOMPARTIDO_v1: framebuffers con el mismo depth de la PSP comparten la imagen de depth
 	bool StvPrimerOpaco;   // STV_DCLOAD_FIJO_v1: el primer draw opaco que cubre el pase evita cargar el color viejo

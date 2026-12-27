@@ -958,6 +958,14 @@ static void EsperarIdleInterno(bool contarEspera, stvmed::Ranura ranura = stvmed
 	}
 }
 
+bool PasadaEnVuelo() {
+	if (NivelActivo() == 0 || !g_workerCreado.load(std::memory_order_relaxed))
+		return false;
+	RastreoCandado rastroCola(kCandCola, "g_muCola");
+	std::lock_guard<std::mutex> lk(g_muCola);
+	return g_corriendo || g_ordenPendiente;
+}
+
 void EsperarIdle() {
 	EsperarIdleInterno(false);
 }

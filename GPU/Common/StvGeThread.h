@@ -531,6 +531,8 @@ void Drenar();
 // Espera (bloqueando el hilo que llama, sin tomar g_mu) a que el worker quede
 // idle y sin ordenes pendientes. Segura desde cualquier hilo del host.
 void EsperarIdle();
+// STV_CONSULTA_v1: hay una pasada en vuelo o una orden sin atender.
+bool PasadaEnVuelo();
 
 // EsperarIdle + Drenar. La frontera segura completa: despues de esto no hay
 // pasada en vuelo ni terminacion sin materializar. Solo desde el EmuThread
