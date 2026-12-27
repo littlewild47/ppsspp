@@ -412,7 +412,9 @@ u32 GPUCommon::DrawSync(int mode) {
 	// semantica correcta), solo candado.
 	if (mode == 0)
 		stvge::EsperarGeParaSync();
+	stvtraza::Consulta tzCons('Y', mode);
 	stvge::CandadoGe candadoGe;
+	tzCons.Tomado();
 	stvge::CandadoDL zonaDL("DrawSync");   // contabilidad de listas
 	gpuStats.perFrame.numDrawSyncs++;
 
@@ -466,7 +468,9 @@ int GPUCommon::ListSync(int listid, int mode) {
 	// emulado, igual que inline) + drenaje, todo antes del candado.
 	if (mode == 0)
 		stvge::EsperarGeParaSync();
+	stvtraza::Consulta tzCons('L', mode);
 	stvge::CandadoGe candadoGe;
+	tzCons.Tomado();
 	stvge::CandadoDL zonaDL("ListSync");   // contabilidad de listas
 	gpuStats.perFrame.numListSyncs++;
 
@@ -549,6 +553,7 @@ static void CopyMatrix24(u32_le *result, const float *mtx, u32 count, u32 cmdbit
 }
 
 bool GPUCommon::GetMatrix24(GEMatrixType type, u32_le *result, u32 cmdbits) {
+	stvtraza::Anotar('M', (uint32_t)type);
 	stvge::CandadoGe candadoGe;  // STV_GE_THREAD_v1: gstate es del worker durante la pasada
 	switch (type) {
 	case GE_MTX_BONE0:

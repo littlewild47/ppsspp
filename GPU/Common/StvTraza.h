@@ -50,4 +50,22 @@ inline void Flip() {
 	}
 #endif
 }
+
+// Consultas DrawSync/ListSync: cuenta todas y anota solo la primera de una racha y las que esperaron el candado > 50 us.
+// dato = consultas acumuladas desde la anotada anterior << 1 | modo. Minuscula = candado en la mano.
+struct Consulta {
+	char c; int modo; double t0 = 0.0;
+	static inline uint32_t n = 0;
+	Consulta(char c_, int modo_) : c(c_), modo(modo_) { if (g_on.load(std::memory_order_relaxed)) { n++; t0 = time_now_d(); } }
+	void Tomado() {
+		if (t0 == 0.0) return;
+		const double t = time_now_d();
+		const uint64_t emu = (uint64_t)CoreTiming::GetGlobalTimeUs();
+		const int prev = g_n.load(std::memory_order_relaxed) - 1;
+		const bool racha = prev >= 0 && prev < kMax && g_ev[prev].c == (char)(c | 32);
+		if (racha && t - t0 < 50e-6) { g_ev[prev].t = t; g_ev[prev].emu = emu; g_ev[prev].dato = (n << 1) | (modo & 1); return; }
+		const int i = g_n.fetch_add(2, std::memory_order_relaxed);
+		if (i + 1 < kMax) { g_ev[i] = Ev{ t0, emu, (n << 1) | (uint32_t)(modo & 1), c, 'E' }; g_ev[i + 1] = Ev{ t, emu, (n << 1) | (uint32_t)(modo & 1), (char)(c | 32), 'E' }; }
+	}
+};
 }  // namespace stvtraza
