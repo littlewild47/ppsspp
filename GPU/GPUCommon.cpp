@@ -110,6 +110,7 @@ void GPUCommon::EndHostFrame() {
 }
 
 static void stvConsultaReset();   // STV_CONSULTA_v1
+static u32 g_consultaMem = 0;
 void GPUCommon::Reinitialize() {
 	// STV_GE_THREAD_v1: sceKernelModule llama esto con el juego en marcha
 	// (reboot de modulo); el memset de dls[] bajo una pasada en vuelo seria
@@ -117,6 +118,7 @@ void GPUCommon::Reinitialize() {
 	stvge::Barrera();
 	stvge::CandadoGe candadoGe;
 	stvConsultaReset();
+	g_consultaMem = 0;
 
 	memset(dls, 0, sizeof(dls));
 	for (int i = 0; i < DisplayListMaxCount; ++i) {
@@ -479,6 +481,18 @@ static u32 g_consultaN = 0, g_consultaEsperas = 0, g_consultaCortas = 0, g_consu
 static std::vector<u8> g_consultaFoto;
 static u32 g_consultaFotoIni = 0;
 
+static constexpr u32 kConsultaCola = 0x20;
+static u32 g_consultaColas = 0;
+static bool ConsultaMemoria() {
+	if (g_consultaMem == 0) {
+		u32 tam = 64 * kConsultaCola;
+		g_consultaMem = kernelMemory.Alloc(tam, true, "StvConsulta");
+		if (g_consultaMem == (u32)-1)
+			g_consultaMem = 0;
+	}
+	return g_consultaMem != 0;
+}
+
 static void stvConsultaReset() {
 	g_consultaId = -1;
 	g_consultaFoto.clear();
@@ -509,14 +523,14 @@ static bool ConsultaAdelantada(const DisplayList &dl, int listid) {
 }
 
 // Antes de una lista nueva: la contestada antes tiene que haber terminado de dibujar de verdad.
-static void ConsultaCerrar(const DisplayList *dls) {
+static void ConsultaCerrar(DisplayList *dls) {
 	static u32 cada = 0;
 	if (cada++ % 256 == 0) {
-		g_consultaValvula = StvPropDef("debug.stv.consulta", 1);
+		g_consultaValvula = g_consultaCortas ? 0 : StvPropDef("debug.stv.consulta", 1);
 		stvge::g_consultaOcio = StvPropDef("debug.stv.consulta.ocio", 1);
 		stvge::g_consultaEstres = StvPropDef("debug.stv.consulta.estres", 0);
 		if (g_consultaN)
-			STV_LOG("STV: consultas adelantadas=%u esperas=%u sin_terminar=%u pisadas=%u (STV_CONSULTA_v1, debug.stv.consulta)", g_consultaN, g_consultaEsperas, g_consultaCortas, g_consultaPisadas);
+			STV_LOG("STV: consultas adelantadas=%u esperas=%u colas=%u sin_terminar=%u pisadas=%u (STV_CONSULTA_v1, debug.stv.consulta)", g_consultaN, g_consultaEsperas, g_consultaColas, g_consultaCortas, g_consultaPisadas);
 	}
 	g_consultaRacha = 0;
 	if (g_consultaId < 0)
@@ -526,9 +540,27 @@ static void ConsultaCerrar(const DisplayList *dls) {
 		stvmed::Cronometro c(stvmed::R_GE_SYNC);
 		stvge::EsperarIdle();
 	}
-	const DisplayList &dl = dls[g_consultaId];
-	if (dl.state == PSP_GE_DL_STATE_RUNNING && dl.stall != 0 && dl.stall - dl.pc > 0x20)
-		g_consultaCortas++;   // el hilo paro a mitad de lista (una senal): queda dibujo sin hacer
+	// Lo que ya termino se agenda ahora: __GeTriggerInterrupt relee el comando de la lista, y el juego esta por reescribirla.
+	stvge::Drenar();
+	DisplayList &dl = dls[g_consultaId];
+	{
+		stvge::CandadoDL zonaDL("ConsultaCerrar");
+		if (dl.state != PSP_GE_DL_STATE_COMPLETED && dl.state != PSP_GE_DL_STATE_NONE && dl.pc != dl.stall) {
+			// Dibujo hecho, pero la ultima senal frena la lista antes de su FINISH/END: ese resto corre desde una copia propia.
+			// Leerlo de la lista ya pisada la dejaba abierta para siempre (el juego consultaba sin fin).
+			const u32 resto = dl.stall - dl.pc;
+			if (resto <= kConsultaCola && Memory::IsValidRange(dl.pc, resto) && ConsultaMemoria()) {
+				const u32 dst = g_consultaMem + (g_consultaId & 63) * kConsultaCola;
+				memcpy(Memory::GetPointerWriteUnchecked(dst), Memory::GetPointerUnchecked(dl.pc), resto);
+				dl.pc = dst;
+				dl.stall = dst + resto;
+				g_consultaColas++;
+			} else {
+				g_consultaCortas++;   // paro a mitad de lista: queda dibujo sin hacer. No se vuelve a adelantar en esta sesion.
+				g_consultaValvula = 0;
+			}
+		}
+	}
 	if (!g_consultaFoto.empty()) {
 		const u8 *m = Memory::GetPointerUnchecked(g_consultaFotoIni);
 		u32 n = 0, lo = 0, hi = 0;
@@ -2251,6 +2283,7 @@ void GPUCommon::DoState(PointerWrap &p) {
 	stvge::Barrera();
 	stvge::CandadoGe candadoGe;
 	stvConsultaReset();
+	if (p.mode == PointerWrap::MODE_READ) g_consultaMem = 0;   // el bloque es de la memoria que se esta reemplazando
 	// STV_STALL_LIBRE_v1: ningun limite pendiente queda afuera del savestate (al guardar se aplica;
 	// al cargar, los pendientes viejos no valen para el estado nuevo).
 	for (int i = 0; i < DisplayListMaxCount && i < stvge::kStvMaxListas; i++) {
