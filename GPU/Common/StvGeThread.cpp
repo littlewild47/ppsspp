@@ -992,15 +992,6 @@ void EsperarGeParaSync() {
 
 // STV_GE_OCIO_v1: ver el encabezado de g_ocio. Solo EmuThread (drena).
 void EsperarAntesDeOcio() {
-	// STV_CONSULTA_v1: el juego ya no tiene nada que correr. Aca se paga la espera de la lista contestada antes, para que
-	// sus interrupciones lleguen ANTES del vblank, en el mismo orden que en la PSP. Se repite en cada ocio hasta COMPLETED.
-	if (g_consultaId >= 0 && g_consultaOcio != 0) {
-		if (gpu->StvConsultaAbierta()) {
-			EsperarIdleInterno(false, stvmed::R_GE_SYNC);
-			Drenar();
-		}
-		return;
-	}
 	if (NivelActivo() == 0 || g_ocio == 0 || (g_ocio == 1 && !g_ocioHolgura))
 		return;
 	g_ocioLlamadas.fetch_add(1, std::memory_order_relaxed);

@@ -157,7 +157,6 @@ public:
 	// recorder y el dump de cuadro tienen afinidad con ese hilo). Cubre lo mismo que decide useFastRunLoop_ en
 	// ProcessDLQueue, para que una pasada del worker jamas caiga en el interprete lento.
 	// STV_AVISO_v1: la lista en curso. Con g_muDL tomado.
-	bool StvConsultaAbierta();   // STV_CONSULTA_v1: la lista contestada antes de tiempo todavia no cerro
 	DisplayList *StvListaActual() { return currentList; }
 	bool StvGeExigeInline() const {
 		return dumpThisFrame_ || dumpNextFrame_ || recorder_.IsActive() ||

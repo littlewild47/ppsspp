@@ -471,9 +471,11 @@ u32 GPUCommon::DrawSync(int mode) {
 // Con la bandera por juego StvConsultaLibre se contesta COMPLETED con la pasada en vuelo, si en tiempo emulado ya pasaron
 // kConsultaUs, y la espera real va antes de la lista siguiente (EnqueueList), cuando el juego volveria a escribir el bufer.
 // El flip ya espera solo la pasada (candado de SetDisplayFramebuffer). A lo sumo UNA lista contestada antes. Solo EmuThread.
+// Casi siempre (97 %) a la lista le falta entonces su FINISH, detras de la ultima senal: corre desde una copia propia.
+// Prueba obligatoria al tocar esto: debug.stv.consulta.estres=4000 (peor orden en cada cuadro) y ningun "SIN FIN" en el log.
 // Valvula: debug.stv.consulta 0 = no, 1 = segun el juego (defecto), 2 = ademas compara la memoria de la lista (testigo).
 static constexpr int kConsultaUs = 5000;
-using stvge::g_consultaId;
+static int g_consultaId = -1;   // la lista contestada antes de tiempo
 static int g_consultaValvula = 1;
 static u32 g_consultaRacha = 0;
 static u64 g_consultaTick[64];
@@ -527,7 +529,6 @@ static void ConsultaCerrar(DisplayList *dls) {
 	static u32 cada = 0;
 	if (cada++ % 256 == 0) {
 		g_consultaValvula = g_consultaCortas ? 0 : StvPropDef("debug.stv.consulta", 1);
-		stvge::g_consultaOcio = StvPropDef("debug.stv.consulta.ocio", 1);
 		stvge::g_consultaEstres = StvPropDef("debug.stv.consulta.estres", 0);
 		if (g_consultaN)
 			STV_LOG("STV: consultas adelantadas=%u esperas=%u colas=%u sin_terminar=%u pisadas=%u (STV_CONSULTA_v1, debug.stv.consulta)", g_consultaN, g_consultaEsperas, g_consultaColas, g_consultaCortas, g_consultaPisadas);
@@ -573,15 +574,6 @@ static void ConsultaCerrar(DisplayList *dls) {
 		g_consultaFoto.clear();
 	}
 	g_consultaId = -1;
-}
-
-bool GPUCommon::StvConsultaAbierta() {
-	stvge::CandadoDL zonaDL("StvConsultaAbierta");
-	const DisplayListState st = dls[g_consultaId].state;
-	if (st != PSP_GE_DL_STATE_COMPLETED && st != PSP_GE_DL_STATE_NONE)
-		return true;
-	g_consultaId = -1;
-	return false;
 }
 
 int GPUCommon::ListSync(int listid, int mode) {
