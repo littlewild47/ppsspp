@@ -2274,8 +2274,10 @@ void GPUCommon::DoState(PointerWrap &p) {
 	// completo. Cubre a todos los callers (el unico real es __DisplayDoState).
 	stvge::Barrera();
 	stvge::CandadoGe candadoGe;
-	stvConsultaReset();
-	if (p.mode == PointerWrap::MODE_READ) g_consultaMem = 0;   // el bloque es de la memoria que se esta reemplazando
+	if (p.mode == PointerWrap::MODE_READ) {   // al guardar NO: el juego sigue, y la lista contestada antes sigue abierta
+		stvConsultaReset();
+		g_consultaMem = 0;   // el bloque es de la memoria que se esta reemplazando
+	}
 	// STV_STALL_LIBRE_v1: ningun limite pendiente queda afuera del savestate (al guardar se aplica;
 	// al cargar, los pendientes viejos no valen para el estado nuevo).
 	for (int i = 0; i < DisplayListMaxCount && i < stvge::kStvMaxListas; i++) {
@@ -2415,6 +2417,10 @@ void GPUCommon::DoState(PointerWrap &p) {
 		if (nextListID < 0 || nextListID > DisplayListMaxCount) {
 			nextListID = 0;
 		}
+		// STV_CONSULTA_v1: el estado no dice si a esta lista ya se la contesto antes de tiempo (al guardar es lo mas comun). Se
+		// la da por contestada: si no lo estaba, es solo un adelanto mas; si lo estaba, protege su FINISH de que lo pisen.
+		if (PSP_CoreParameter().compat.flags().StvConsultaLibre && currentList && currentList->started && currentList->state == PSP_GE_DL_STATE_RUNNING && currentList->pc != currentList->startpc)
+			g_consultaId = currentList->id;
 		recorder_.RestartAfterLoad();
 	}
 }
