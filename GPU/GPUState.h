@@ -672,6 +672,9 @@ public:
 	// The EQUAL depth test is done as GEQUAL, and the fragment shader discards what's in front of a copy of the
 	// depth buffer (bound where shader blending binds its framebuffer copy, which these draws then don't use).
 	bool shaderDepthEqual;
+	// STV_VARYINGS_v1: this draw's secondary color is known to be zero, so the shaders don't
+	// interpolate it. Set per draw by DrawEngineVulkan.
+	bool stvSinEspecular = false;
 
 	GEBufferFormat framebufFormat;
 	// Some games use a very specific masking setup to draw into the alpha channel of a 4444 target using the blue channel of a 565 target.

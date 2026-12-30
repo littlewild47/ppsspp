@@ -1175,17 +1175,19 @@ void FramebufferManagerCommon::CopyToColorFromOverlappingFramebuffers(VirtualFra
 				// formato reinterpretaba el framebuffer ENTERO (~0,3 ms por cuadro en dos pases). Si src y dst son
 				// pareja de alias ya sincronizada y dst no se escribio desde entonces, dst == reinterpretar(src) salvo
 				// en lo que src escribio desde la sincronizacion: se copia solo eso, con la MISMA correspondencia
-				// texel-pixel que la copia entera (solo 16<->32 bits a escala 1x, sin desplazamientos: entera).
-				static int stvParcial = -1;
-				if (stvParcial < 0) stvParcial = StvPropDef("debug.stv.reinterp", 1);
+				// texel-pixel que la copia entera (solo 16<->32 bits a escala entera, sin desplazamientos: entera).
+				static int stvParcial = -1, nLee = 0;
+				if (stvParcial < 0 || (++nLee & 63) == 0) stvParcial = StvPropDef("debug.stv.reinterp", 1);
 				int r[4];
-				const bool parcialOk = stvParcial >= 1 && scaleFactorX != 1.0f && src->renderScaleFactor == 1.0f && dst->renderScaleFactor == 1.0f &&
+				const bool parcialOk = stvParcial >= 1 && scaleFactorX != 1.0f && src->renderScaleFactor == dst->renderScaleFactor && floorf(src->renderScaleFactor) == src->renderScaleFactor &&
 					source.xOffset == 0 && source.yOffset == 0 && src->fbo && dst->fbo && draw_->StvAliasParcial(src->fbo, dst->fbo, r);
 				static int nP = 0, nV = 0, nC = 0;
 				if (parcialOk) {
 					if (r[2] > r[0] && r[3] > r[1]) {
 						// alinear x a la relacion de pixeles (565->8888: pares de 565 hacen un 8888)
-						const int al = scaleFactorX < 1.0f ? (int)(1.0f / scaleFactorX + 0.5f) : 1;
+						// a escala N el sombreador arma cada pixel PSP con sus N pixeles de render: bloques PSP enteros (v2, arco GoW CoO)
+						const int esc = (int)src->renderScaleFactor;
+						const int al = esc * (scaleFactorX < 1.0f ? (int)(1.0f / scaleFactorX + 0.5f) : 1);
 						const int sx1 = (r[0] / al) * al, sx2 = std::min(((r[2] + al - 1) / al) * al, (int)srcWidth);
 						const int sy1 = r[1], sy2 = std::min(r[3], (int)srcHeight);
 						if (sx2 > sx1 && sy2 > sy1)
@@ -1969,6 +1971,28 @@ bool FramebufferManagerCommon::BindFramebufferAsColorTexture(int stage, VirtualF
 					// veia esos draws. Saltear eso daba 0,17 % de pixeles distintos en el bloom de GoS.)
 					draw_->BindFramebufferAsTexture(framebuffer->stvGemela, stage, Draw::Aspect::COLOR_BIT, layer);
 					return true;
+				}
+				// STV_ALTERNA_DISJUNTA_v1 (arco CoO, 2026-12-30): si lo que este draw va a leer no toca nada de lo escrito
+				// desde el ultimo intercambio, la gemela tiene ahi el mismo contenido: se lee sin cortar el pase. La zona
+				// leida sale de los UV (through) o, si no se conocen, de la textura entera; con 1 px por el bilineal.
+				// debug.stv.disjunta: 1 = activo (defecto), 0 = intercambiar siempre.
+				static int stvDisjunta = -1; static int stvDisN = 0;
+				if ((stvDisN++ & 255) == 0) stvDisjunta = StvPropDef("debug.stv.disjunta", 1);
+				if (stvDisjunta >= 1 && stvAlternaPaso_ == framebuffer && framebuffer->stvGemela && framebuffer->stvGemelaLista && framebuffer->stvGemelaDe == framebuffer->fbo &&
+					(flags & BINDFBCOLOR_APPLY_TEX_OFFSET) && (int)gstate.getTextureFormat() <= 3 && (int)gstate.getTextureFormat() == (int)framebuffer->fb_format) {
+					const int tw = gstate.getTextureWidth(0), th = gstate.getTextureHeight(0);
+					int x, y, w, h;
+					const bool uv = SelfTextureReadRect(framebuffer, flags, &x, &y, &w, &h) && gstate_c.vertBounds.maxU <= tw && gstate_c.vertBounds.maxV <= th;
+					if (!uv) { x = (int)gstate_c.curTextureXOffset - 1; y = (int)gstate_c.curTextureYOffset - 1; w = tw + 2; h = th + 2; }
+					const float ex = framebuffer->renderScaleFactor;
+					const bool toca = (x - 1) * ex < stvR[2] && (x + w + 1) * ex > stvR[0] && (y - 1) * ex < stvR[3] && (y + h + 1) * ex > stvR[1];
+					static int avisos = 0;
+					if (avisos < 60) { avisos++; STV_LOG("STVDISJUNTA uv=%d lee %d,%d %dx%d escrito %d,%d-%d,%d %s", (int)uv, x, y, w, h, stvR[0], stvR[1], stvR[2], stvR[3], toca ? "toca" : "LIBRE"); }
+					if (!toca) {
+						draw_->BindFramebufferAsTexture(framebuffer->stvGemela, stage, Draw::Aspect::COLOR_BIT, layer);
+						gstate_c.Dirty(DIRTY_TEXTURE_PARAMS);  // el proximo draw puede leer otra zona
+						return true;
+					}
 				}
 				Draw::Framebuffer *a = framebuffer->fbo;
 				if (framebuffer->stvGemela && (framebuffer->stvGemelaDe != a || framebuffer->stvGemela->Width() != a->Width() || framebuffer->stvGemela->Height() != a->Height() ||

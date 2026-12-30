@@ -557,6 +557,7 @@ void TextureCacheCommon::UpdateMaxSeenV(TexCacheEntry *entry, bool throughMode) 
 }
 
 TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
+	stvCajasActuales_.reset();  // STV_PARTICULA_v1
 	u8 level = 0;
 	if (IsFakeMipmapChange()) {
 		level = std::max(0, gstate.getTexLevelOffset16() / 16);
@@ -1033,6 +1034,9 @@ TextureApplyResult TextureCacheCommon::ApplyTextureFinish(TexCacheEntry *entry, 
 		}
 		gstate_c.SetTextureSolidAlpha((entry->status & TexStatus::ALPHA_SOLID) != 0);
 		gstate_c.SetTextureIs3D((entry->status & TexStatus::IS_3D) != 0);
+		if (!isVideo && !(entry->status & (TexStatus::CLUT8_INDEXED | TexStatus::IS_3D))) {
+			stvCajasActuales_ = entry->stvCajas;  // STV_PARTICULA_v1
+		}
 		if (entry->status & TexStatus::CLUT8_INDEXED) {
 			bool smoothedDepal = false;
 			u32 depthUpperBits = 0;

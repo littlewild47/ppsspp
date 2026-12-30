@@ -367,6 +367,8 @@ public:
 			if (d.depthTestEnable && d.depthCompareOp != VK_COMPARE_OP_ALWAYS) b |= 4;
 			if (d.stencilTestEnable) b |= 8;
 			if (d.stencilTestEnable && (d.front.compareOp != VK_COMPARE_OP_ALWAYS || d.front.passOp != VK_STENCIL_OP_KEEP || d.front.failOp != VK_STENCIL_OP_KEEP || d.front.depthFailOp != VK_STENCIL_OP_KEEP)) b |= 16;
+			if (d.stencilTestEnable && (d.front.passOp != VK_STENCIL_OP_KEEP || d.front.failOp != VK_STENCIL_OP_KEEP || d.front.depthFailOp != VK_STENCIL_OP_KEEP ||
+				d.back.passOp != VK_STENCIL_OP_KEEP || d.back.failOp != VK_STENCIL_OP_KEEP || d.back.depthFailOp != VK_STENCIL_OP_KEEP)) b |= 32;   // puede escribir stencil
 			curRenderStep_->render.stvDepthBits |= b;
 		}
 		_dbg_assert_(pipeline != nullptr);

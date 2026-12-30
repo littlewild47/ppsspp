@@ -275,6 +275,7 @@ struct VulkanExtensions {
 	bool KHR_present_wait;  // Same
 	bool GOOGLE_display_timing;
 	bool EXT_provoking_vertex;
+	bool EXT_load_store_op_none;  // STV_ZSINTOCAR_v1
 	bool KHR_portability_subset;
 	bool KHR_present_mode_fifo_latest_ready;
 	bool EXT_scalar_block_layout;

@@ -142,6 +142,10 @@ private:
 	void ApplyDrawStateLate(VulkanRenderManager *renderManager, bool applyStencilRef, uint8_t stencilRef, bool useBlendConstant);
 	// STV_SOMBRA_RECORTE_v1 (ver GPU/Vulkan/StvSombraRecorte.h)
 	int StvSomClasificarHW();
+	std::vector<u16> stvParticulaDe_;  // de que vertice se copio cada uno nuevo
+	bool StvParticulaCandidato(GEPrimitiveType prim) const;
+	void StvVaryings();  // STV_VARYINGS_v1
+	void StvParticulaRecortar(CpuClip *clip, int *vertexCount);  // STV_PARTICULA_v1: recorta decoded_/decIndex_
 	void StvSomSilueta(GEPrimitiveType prim, int vertexCount, bool useElements, class VulkanRenderManager *rm);
 	struct StvSomSub { int primero, cuenta, x1, y1, x2, y2; };
 	bool StvSomProyeccion(GEPrimitiveType prim, int vertexCount, bool useElements, int *sx1, int *sy1, int *sx2, int *sy2, std::vector<StvSomSub> *subs);

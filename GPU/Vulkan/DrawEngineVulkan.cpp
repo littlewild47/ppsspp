@@ -173,6 +173,7 @@ void DrawEngineVulkan::DeviceRestore(Draw::DrawContext *draw) {
 	InitDeviceObjects();
 }
 
+static int stvVary = 1;    // STV_VARYINGS_v1
 void DrawEngineVulkan::BeginFrame() {
 	DrawEngineCommon::BeginFrame();
 	if (!invalidationCallbackInstalled_) {
@@ -191,6 +192,20 @@ void DrawEngineVulkan::BeginFrame() {
 	}
 	StvAbGate() = StvPropInt("debug.stv.abgate");
 	StvSombra::InicioCuadro();  // STV_SOMBRA_RECORTE_v1
+	{	// STV_PARTICULA_v1
+		StvParticula::Modo() = StvPropDef("debug.stv.particula", 1);
+		stvVary = StvPropDef("debug.stv.vary", 1);
+		static int n = 0;
+		StvParticula::Stats &s = StvParticula::St();
+		if (++n >= 120) {
+			n = 0;
+			if (StvParticula::Modo() >= 2)
+				STV_LOG("STVPARTICULA: por 120 cuadros draws=%d conCaja=%d tri=%d fuera=%d recortados=%d enteros=%d (raros %d) area UV %.0f%% | sin: caja=%d clamp=%d medida=%d formato=%d | texturas %d de %d",
+					s.draws, s.conCaja, s.tri, s.fuera, s.recortados, s.enteros, s.raros, s.uvAntes > 0 ? 100.0 * s.uvDespues / s.uvAntes : 100.0,
+					s.motivo[0], s.motivo[1], s.motivo[2], s.motivo[3], s.texSi, s.texTot);
+			s = StvParticula::Stats();
+		}
+	}
 	if ((StvAbGate() || StvPropInt("debug.stv.abmarca") == 1) && StvAbFase() == 1 && draw_) {
 		static Draw::Framebuffer *stvMarca = nullptr;
 		if (!stvMarca) stvMarca = draw_->CreateFramebuffer({ 32, 32, 1, 1, 0, false, "STVMarcaAB" });
@@ -282,6 +297,175 @@ static bool StvDrawNulo() {
 	static int n = 0;
 	if (modo >= 2 && (++n % 600) == 1) STV_LOG("STVNULO: draw nulo salteado (%d)", n);
 	return true;
+}
+
+// STV_VARYINGS_v1 (arco CoO, 2026-12-30). En la Mali-G57 un pixel de particula cuesta lo que cuestan sus varyings. En la
+// pelea del basilisco el fuego pinta 12-14 pantallas por cuadro y el color especular solo eran 1,7 ms. Sobra cuando
+// ninguna luz encendida puede dar brillo: vale cero. debug.stv.vary=0 lo apaga; respeta STV_AB_v1.
+// Refutado: uv en 16 bits (peor), color plano (flat cuesta lo mismo).
+void DrawEngineVulkan::StvVaryings() {
+	bool sinEsp = false;
+	if (stvVary && StvAbActivo() && gstate.isLightingEnabled() && !gstate.isModeThrough() && !gstate.isModeClear() && gstate.isUsingSecondaryColor()) {
+		const bool colorEnVertice = (lastVType_ & GE_VTYPE_COL_MASK) != 0 && (gstate.materialupdate & 4) != 0;
+		sinEsp = true;
+		if (colorEnVertice || gstate.getMaterialSpecular() != 0)
+			for (int i = 0; i < 4 && sinEsp; i++)
+				if (gstate.isLightChanEnabled(i) && gstate.isUsingSpecularLight(i) && gstate.getSpecularColor(i) != 0) sinEsp = false;
+	}
+	if (sinEsp != gstate_c.stvSinEspecular) {
+		gstate_c.stvSinEspecular = sinEsp;
+		gstate_c.Dirty(DIRTY_VERTEXSHADER_STATE | DIRTY_FRAGMENTSHADER_STATE);
+	}
+}
+
+// ===== STV_PARTICULA_v1 (GPU/Common/StvParticula.h) ================================================
+// Solo mezclas donde alfa 0 devuelve el destino, sin nada mas que escribir.
+bool DrawEngineVulkan::StvParticulaCandidato(GEPrimitiveType prim) const {
+	if (StvParticula::Modo() < 1 || !StvAbActivo()) return false;
+	if (prim != GE_PRIM_TRIANGLES && prim != GE_PRIM_TRIANGLE_STRIP && prim != GE_PRIM_TRIANGLE_FAN) return false;
+	if (gstate.isModeThrough() || gstate.isModeClear() || !gstate.isAlphaBlendEnabled() || !gstate.isTextureMapEnabled()) return false;
+	if (gstate.getShadeMode() == GE_SHADE_FLAT) return false;   // la tira pasa a lista: no cambiar el vertice que manda
+	if (gstate.getBlendEq() != GE_BLENDMODE_MUL_AND_ADD || gstate.getBlendFuncA() != GE_SRCBLEND_SRCALPHA) return false;
+	if (gstate.getBlendFuncB() != GE_DSTBLEND_INVSRCALPHA && !(gstate.getBlendFuncB() == GE_DSTBLEND_FIXB && gstate.getFixB() == 0xFFFFFF)) return false;
+	if (gstate.isLogicOpEnabled() || gstate.isStencilTestEnabled() || (gstate.isDepthTestEnabled() && gstate.isDepthWriteEnabled())) return false;
+	if (gstate.getUVGenMode() != GE_TEXMAP_TEXTURE_COORDS || !gstate.isTextureAlphaUsed()) return false;
+	if (gstate.getTextureFunction() != GE_TEXFUNC_MODULATE && gstate.getTextureFunction() != GE_TEXFUNC_REPLACE) return false;
+	return true;
+}
+
+void DrawEngineVulkan::StvParticulaRecortar(CpuClip *clip, int *vertexCount) {
+	using namespace StvParticula;
+	Stats &st = St();
+	st.draws++;
+	const Cajas *cajas = textureCache_->StvCajasActuales();
+	if (!cajas) {
+		st.motivo[0]++;
+		return;
+	}
+	// curTexture[XY]Offset no se mira: sin needShaderTexClamp nadie lo aplica, y queda el del ultimo framebuffer.
+	if (gstate_c.needShaderTexClamp) { st.motivo[1]++; return; }
+	if (cajas->w != gstate.getTextureWidth(0) || cajas->h != gstate.getTextureHeight(0) || gstate_c.curTextureWidth != cajas->w || gstate_c.curTextureHeight != cajas->h) { st.motivo[2]++; return; }
+	const DecVtxFormat &f = clip->fmt;
+	const int n = *vertexCount;
+	if (f.w0fmt != 0 || f.uvfmt != DEC_FLOAT_2 || n > MAX_INDICES || clip->numVerts >= VERTEX_BUFFER_MAX - 8) { st.motivo[3]++; return; }
+	// Un vertice nuevo copia color y normal: con luces que dependen de la posicion no daria el color interpolado.
+	if (gstate.isLightingEnabled()) {
+		for (int i = 0; i < 4; i++)
+			if (gstate.isLightChanEnabled(i) && !gstate.isDirectionalLight(i)) { st.motivo[1]++; return; }
+	}
+	st.conCaja++;
+
+	const bool conColor = f.c0fmt != 0;
+	const bool alfaDeColor = conColor && (!gstate.isLightingEnabled() || (gstate.materialupdate & 1));
+	const bool replace = gstate.getTextureFunction() == GE_TEXFUNC_REPLACE;
+	const bool clampU = gstate.isTexCoordClampedS(), clampV = gstate.isTexCoordClampedT();
+	const bool estad = Modo() >= 2;
+	const int stride = f.stride;
+	static u16 nuevos[MAX_INDICES / 3 * 15];
+	int m = 0, nv = clip->numVerts;
+	stvParticulaDe_.clear();
+	auto vert = [&](int i) { return decoded_ + i * stride; };
+	auto alfa = [&](int i) { return replace ? 255 : alfaDeColor ? (int)vert(i)[f.c0off + 3] : (int)gstate.getMaterialAmbientA(); };
+
+	// El GE descarta entero un triangulo con un vertice fuera del rango de 4096 o de frente al plano cercano; un recorte
+	// podria dejar adentro lo que descartaba. Esos se dejan como estan.
+	const float *mt = gstate_c.worldviewproj;
+	const float sx = gstate.getViewportXScale(), sy = gstate.getViewportYScale(), cx = gstate.getViewportXCenter(), cy = gstate.getViewportYCenter();
+	auto enRango = [&](const V &v) {
+		const float w = v.x * mt[3] + v.y * mt[7] + v.z * mt[11] + mt[15];
+		if (!(w > 1e-6f)) return false;
+		const float px = (v.x * mt[0] + v.y * mt[4] + v.z * mt[8] + mt[12]) * sx / w + cx;
+		const float py = (v.x * mt[1] + v.y * mt[5] + v.z * mt[9] + mt[13]) * sy / w + cy;
+		return px >= 1.0f && py >= 1.0f && px < 4095.0f && py < 4095.0f;
+	};
+	bool cambio = false;
+	for (int t = 0; t + 2 < n; t += 3) {
+		const u16 *ix = decIndex_ + t;
+		if (m + 3 > (int)ARRAY_SIZE(nuevos)) return;
+		// Los dos triangulos de un rectangulo usan el mismo alfa: con cajas distintas no coincidirian en la diagonal.
+		int a = std::max(alfa(ix[0]), std::max(alfa(ix[1]), alfa(ix[2])));
+		auto comparten = [&](int s) {
+			if (s < 0 || s + 2 >= n) return false;
+			int c = 0;
+			for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) c += ix[i] == decIndex_[s + j];
+			return c >= 2;
+		};
+		int alfaTanda = a;
+		for (int s : { t - 3, t + 3 })
+			if (comparten(s)) for (int j = 0; j < 3; j++) alfaTanda = std::max(alfaTanda, alfa(decIndex_[s + j]));
+		if (estad) st.tri++;
+
+		Rect r;
+		bool recorta;
+		if (!CajaUV(*cajas, alfaTanda, clampU, clampV, &r, &recorta)) { cambio = true; if (estad) st.fuera++; continue; }
+		bool entero = !recorta;
+		V p[3], q[8];
+		if (!entero) {
+			for (int i = 0; i < 3; i++) {
+				const float *uv = (const float *)(vert(ix[i]) + f.uvoff), *pos = (const float *)(vert(ix[i]) + f.posoff);
+				p[i] = { uv[0], uv[1], pos[0], pos[1], pos[2] };
+				if (!enRango(p[i])) entero = true;
+			}
+			// Color y normal se copian: solo si son iguales en los tres.
+			for (int i = 1; i < 3 && !entero; i++) {
+				if (conColor && memcmp(vert(ix[0]) + f.c0off, vert(ix[i]) + f.c0off, 4) != 0) entero = true;
+				if (f.c1fmt && memcmp(vert(ix[0]) + f.c1off, vert(ix[i]) + f.c1off, 4) != 0) entero = true;
+				if (f.nrmfmt && gstate.isLightingEnabled() && memcmp(vert(ix[0]) + f.nrmoff, vert(ix[i]) + f.nrmoff, 12) != 0) entero = true;
+			}
+			if (entero && estad) st.raros++;
+		}
+		// Repetida, cada copia de la textura que toca el triangulo tiene su caja: el humo son rectangulos girados con UV
+		// de -0,2 a 1,2. En un eje sin recorte hay una sola franja.
+		int iu1 = 0, iu2 = 0, iv1 = 0, iv2 = 0;
+		if (!entero) {
+			const float umin = std::min(p[0].u, std::min(p[1].u, p[2].u)), umax = std::max(p[0].u, std::max(p[1].u, p[2].u));
+			const float vmin = std::min(p[0].v, std::min(p[1].v, p[2].v)), vmax = std::max(p[0].v, std::max(p[1].v, p[2].v));
+			if (!(umax - umin < 4.0f && vmax - vmin < 4.0f && fabsf(umin) < 64.0f && fabsf(vmin) < 64.0f)) {
+				entero = true;
+			} else {
+				if (!clampU && !std::isinf(r.u1)) { iu1 = (int)ceilf(umin - r.u2); iu2 = (int)floorf(umax - r.u1); }
+				if (!clampV && !std::isinf(r.v1)) { iv1 = (int)ceilf(vmin - r.v2); iv2 = (int)floorf(vmax - r.v1); }
+				if ((iu2 - iu1 + 1) * (iv2 - iv1 + 1) > 9) entero = true;
+			}
+			if (entero && estad) st.raros++;
+		}
+		const int m0 = m;
+		bool igual = false;
+		for (int iv = iv1; iv <= iv2 && !entero && !igual; iv++) for (int iu = iu1; iu <= iu2; iu++) {
+			const Rect ri = { r.u1 + iu, r.v1 + iv, r.u2 + iu, r.v2 + iv };
+			const int k = Recortar(p, ri, q);
+			if (k == 0) continue;
+			if (k == 3 && memcmp(p, q, sizeof(p)) == 0) { igual = true; break; }
+			if (nv + k > VERTEX_BUFFER_MAX - 1 || m + 15 > (int)ARRAY_SIZE(nuevos)) return;  // no entra: el dibujo queda como vino
+			if (estad) st.uvDespues += Area(q, k);
+			for (int i = 0; i < k; i++) {
+				u8 *d = vert(nv + i);
+				memcpy(d, vert(ix[0]), stride);
+				stvParticulaDe_.push_back(ix[0]);
+				memcpy(d + f.uvoff, &q[i].u, 8);
+				memcpy(d + f.posoff, &q[i].x, 12);
+			}
+			for (int i = 1; i + 1 < k; i++) { nuevos[m++] = nv; nuevos[m++] = nv + i; nuevos[m++] = nv + i + 1; }
+			nv += k;
+		}
+		if (estad && !entero) { st.uvAntes += Area(p, 3); if (igual) st.uvDespues += Area(p, 3); }
+		if (entero || igual) {
+			memcpy(nuevos + m, ix, 6); m += 3;
+			if (estad) st.enteros++;
+		} else {
+			cambio = true;
+			if (estad) { if (m == m0) st.fuera++; else st.recortados++; }
+		}
+	}
+	if (!cambio) return;
+	memcpy(decIndex_, nuevos, m * sizeof(u16));
+	*vertexCount = m;
+	if (clip->cpuLitStream) {
+		cpuLitStream_.resize(nv * 8);
+		for (int i = clip->numVerts; i < nv; i++) memcpy(&cpuLitStream_[i * 8], &cpuLitStream_[stvParticulaDe_[i - clip->numVerts] * 8], 8);
+		clip->cpuLitStream = cpuLitStream_.data();
+	}
+	clip->numVerts = nv;
 }
 
 // ===== STV_SOMBRA_RECORTE_v1 =====================================================================
@@ -693,10 +877,10 @@ void DrawEngineVulkan::StvSomThrough(const SoftwareTransformResult &result, bool
 				}
 				const Caja src = { u1, v1, u2, v2 };
 				const int tw = gstate.getTextureWidth(0), th = gstate.getTextureHeight(0);
-				const bool clampEntera = gstate.isTexCoordClampedS() && gstate.isTexCoordClampedT() &&
-					fabsf(src.x1) < 0.01f && fabsf(src.y1) < 0.01f && fabsf(src.x2 - tw) < 0.01f && fabsf(src.y2 - th) < 0.01f;
+				const bool cs = gstate.isTexCoordClampedS(), ct = gstate.isTexCoordClampedT();
+				const bool clamp[4] = { cs && fabsf(src.x1) < 0.01f, ct && fabsf(src.y1) < 0.01f, cs && fabsf(src.x2 - tw) < 0.01f, ct && fabsf(src.y2 - th) < 0.01f };
 				const int sbpp = Bpp(StvSomFmtTex(gstate.getTextureFormat()));
-				Copia(ta, StvSomTexStride(), sbpp, src, clampEntera, rt, st, Bpp(fmt), dst);
+				Copia(ta, StvSomTexStride(), sbpp, src, clamp, rt, st, Bpp(fmt), dst);
 				return;
 			}
 		}
@@ -784,7 +968,16 @@ void DrawEngineVulkan::Flush() {
 			if (stvSomTipo == 1) StvSombra::Escritura(gstate.getFrameBufAddress(), StvSomPitchRT());
 			stvSomTipo = 0;
 		}
-		if (cpuClip.active || (lastVType_ & GE_VTYPE_WEIGHT_MASK) || stvSomTipo != 0) {
+		// STV_PARTICULA_v1: los vertices se suben despues de aplicar la textura, que es cuando se sabe que recortar.
+		const bool stvParticula = stvSomTipo == 0 && !useDepthRaster_ && StvParticulaCandidato(prim);
+		if (stvParticula) {
+			if (cpuClip.active) {
+				DecodeClipCull(&cpuClip, &prim, &vertexCount, &maxIndex, &useElements);
+			} else {
+				DecodeVerts(dec_, decoded_);
+				cpuClip.numVerts = numDecodedVerts_;
+			}
+		} else if (cpuClip.active || (lastVType_ & GE_VTYPE_WEIGHT_MASK) || stvSomTipo != 0) {
 			// If skinning, or clipping on the CPU, we're predecoding into "decoded". So make sure we're done, then
 			// push that content.
 			if (cpuClip.active) {
@@ -806,7 +999,9 @@ void DrawEngineVulkan::Flush() {
 		}
 
 		if (!cpuClip.active) {
-			DecodeIndsAndGetData(&prim, &vertexCount, &maxIndex, &useElements, false);
+			// Los recortes trabajan con listas de triangulos: una tira suelta no se convierte si no se fuerza (Chains of
+			// Olympus proyecta la sombra con cientos de tiras).
+			DecodeIndsAndGetData(&prim, &vertexCount, &maxIndex, &useElements, stvParticula || stvSomTipo != 0);
 		}
 		gpuStats.perFrame.numVertsDrawn += vertexCount;
 		// STV_SOMBRA_RECORTE_v1
@@ -820,7 +1015,8 @@ void DrawEngineVulkan::Flush() {
 
 		VkBuffer cpuLitBuf = VK_NULL_HANDLE;
 		uint32_t cpuLitOffset = 0;
-		if (cpuClip.cpuLit) {
+		auto stvSubirCpuLit = [&]() {
+			if (!cpuClip.cpuLit) return;
 			if (cpuClip.cpuLitStream) {
 				const uint32_t size = cpuClip.numVerts * 8;
 				u8 *dest = (u8 *)pushVertex_->Allocate(size, 4, &cpuLitBuf, &cpuLitOffset);
@@ -828,7 +1024,8 @@ void DrawEngineVulkan::Flush() {
 			} else {
 				cpuLitBuf = ZeroCpuLitStream(renderManager);
 			}
-		}
+		};
+		if (!stvParticula) stvSubirCpuLit();
 
 		bool hasColor = (lastVType_ & GE_VTYPE_COL_MASK) != GE_VTYPE_COL_NONE;
 		if (gstate.isModeThrough()) {
@@ -851,6 +1048,16 @@ void DrawEngineVulkan::Flush() {
 			// This catches the case of clearing a texture.
 			gstate_c.Dirty(DIRTY_TEXTURE_IMAGE);
 		}
+
+		if (stvParticula) {  // STV_PARTICULA_v1
+			if (prim == GE_PRIM_TRIANGLES) StvParticulaRecortar(&cpuClip, &vertexCount);
+			stvSubirCpuLit();
+			const VkDeviceSize size = cpuClip.numVerts * cpuClip.fmt.stride;
+			u8 *dest = (u8 *)pushVertex_->Allocate(size, 4, &vbuf, &vbOffset);
+			memcpy(dest, decoded_, size);
+		}
+
+		StvVaryings();  // STV_VARYINGS_v1
 
 		if (!lastPipeline_ || gstate_c.IsDirty(DIRTY_BLEND_STATE | DIRTY_VIEWPORTSCISSOR_STATE | DIRTY_RASTER_STATE | DIRTY_DEPTHSTENCIL_STATE | DIRTY_VERTEXSHADER_STATE | DIRTY_FRAGMENTSHADER_STATE) || prim != lastPrim_) {
 			if (prim != lastPrim_ || gstate_c.IsDirty(DIRTY_BLEND_STATE | DIRTY_VIEWPORTSCISSOR_STATE | DIRTY_RASTER_STATE | DIRTY_DEPTHSTENCIL_STATE)) {
@@ -1034,6 +1241,17 @@ void DrawEngineVulkan::Flush() {
 			gstate_c.Dirty(DIRTY_TEXTURE_IMAGE);
 		}
 
+		// STV_PARTICULA_v1: la tanda viene por aca si uno de sus vertices queda detras de la camara: es el humo cercano, el mas grande.
+		int stvNumVerts = numDecodedVerts_;
+		if (!useDepthRaster_ && prim == GE_PRIM_TRIANGLES && StvParticulaCandidato(prim)) {
+			CpuClip c;
+			c.fmt = dec_->GetDecVtxFmt();
+			c.numVerts = numDecodedVerts_;
+			StvParticulaRecortar(&c, &vertexCount);
+			stvNumVerts = c.numVerts;
+		}
+		StvVaryings();
+
 		SoftwareTransformResult result{};
 		SoftwareTransformParams params{};
 		params.decoded = decoded_;
@@ -1049,7 +1267,7 @@ void DrawEngineVulkan::Flush() {
 
 		// The texture needs to have been applied when running RunSoftwareTransform, however we must not have applied the sampler yet since it takes
 		// result.pixelMapped as an input.
-		const SoftwareTransformAction action = RunSoftwareTransform(params, prim, dec_->VertexType(), dec_->GetDecVtxFmt(), numDecodedVerts_, VERTEX_BUFFER_MAX, vertexCount, inds, RemainingIndices(inds), &result);
+		const SoftwareTransformAction action = RunSoftwareTransform(params, prim, dec_->VertexType(), dec_->GetDecVtxFmt(), stvNumVerts, VERTEX_BUFFER_MAX, vertexCount, inds, RemainingIndices(inds), &result);
 		StvSomThrough(result, action == SW_CLEAR, prim, decIndex_, vertexCount);  // STV_SOMBRA_RECORTE_v1 (con los indices del juego, antes de expandir)
 		// Only here, where we know whether to clear or to draw primitives, should we actually set the current framebuffer! Because that gives use the opportunity
 		// to use a "pre-clear" render pass, for high efficiency on tilers.

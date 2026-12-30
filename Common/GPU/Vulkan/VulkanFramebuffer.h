@@ -160,11 +160,13 @@ enum class VKRRenderPassLoadAction : uint8_t {
 	KEEP,  // default. avoid when possible.
 	CLEAR,
 	DONT_CARE,
+	NONE,  // STV_ZSINTOCAR_v1: el contenido no se toca (VK_EXT_load_store_op_none)
 };
 
 enum class VKRRenderPassStoreAction : uint8_t {
 	STORE,  // default. avoid when possible.
 	DONT_CARE,
+	NONE,  // STV_ZSINTOCAR_v1: el contenido no se toca (VK_EXT_load_store_op_none)
 };
 
 struct RPKey {

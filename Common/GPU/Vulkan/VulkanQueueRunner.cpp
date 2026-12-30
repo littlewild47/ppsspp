@@ -352,6 +352,32 @@ void VulkanQueueRunner::PreprocessSteps(std::vector<VKRStep *> &steps) {
 		}
 	}
 
+	// STV_ZSINTOCAR_v1 (arco GoW CoO, 2026-12-30): la composicion del bloom de God of War reabre el cuadro solo para LEER
+	// el stencil. Un pase que no escribe ni profundidad ni stencil no tiene que volver a guardarlos (son los mismos
+	// bytes), y si ademas no prueba la profundidad tampoco tiene que cargarla. Con VK_EXT_load_store_op_none el
+	// contenido de la imagen queda intacto. debug.stv.zsintocar: 0 apagado, 1 encendido (defecto), 2 + cuenta.
+	if (vulkan_->Extensions().EXT_load_store_op_none) {
+		static int modo = -1, nLee = 0, nPases = 0;
+		if (modo < 0 || (++nLee & 63) == 0) modo = StvPropDef("debug.stv.zsintocar", 1);
+		for (size_t i = 0; modo >= 1 && i < steps.size(); i++) {
+			VKRStep *s = steps[i];
+			if (s->stepType != VKRStepType::RENDER || !s->render.framebuffer || !s->render.framebuffer->HasDepth()) continue;
+			const uint8_t b = s->render.stvDepthBits;
+			if (!b || (b & (1 | 2 | 32))) continue;   // sin pipelines con estado conocido, o prueba/escribe profundidad, o escribe stencil
+			if (s->render.depthLoad != VKRRenderPassLoadAction::KEEP || s->render.stencilLoad != VKRRenderPassLoadAction::KEEP) continue;
+			if (s->render.depthStore != VKRRenderPassStoreAction::STORE || s->render.stencilStore != VKRRenderPassStoreAction::STORE) continue;
+			bool borra = false;
+			for (const auto &c : s->commands)
+				if (c.cmd == VKRRenderCommand::CLEAR && (c.clear.clearMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))) borra = true;
+			if (borra) continue;
+			s->render.depthLoad = VKRRenderPassLoadAction::NONE;
+			s->render.depthStore = VKRRenderPassStoreAction::NONE;
+			s->render.stencilStore = VKRRenderPassStoreAction::NONE;
+			nPases++;
+		}
+		if (modo >= 2 && (nLee % 300) == 0) { STV_LOG("STVZSINTOCAR: %d pases en 300 cuadros", nPases); nPases = 0; }
+	}
+
 	// STV (dcload): pases cuyo primer draw es opaco y cubre todo: el color anterior
 	// no hace falta cargarlo. 1 = solo contar, 2 = aplicar (colorLoad DONT_CARE).
 	{

@@ -805,6 +805,7 @@ VkResult VulkanContext::CreateDevice(int physical_device, const std::vector<cons
 		extensionsLookup_.KHR_present_wait = EnableDeviceExtension(VK_KHR_PRESENT_WAIT_EXTENSION_NAME, 0);
 	}
 
+	extensionsLookup_.EXT_load_store_op_none = EnableDeviceExtension(VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME, 0);  // STV_ZSINTOCAR_v1
 	extensionsLookup_.EXT_provoking_vertex = EnableDeviceExtension(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME, 0);
 	// Required to be enabled where it exists (MoltenVK). Tells what Metal can't do.
 	extensionsLookup_.KHR_portability_subset = EnableDeviceExtension(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME, 0);

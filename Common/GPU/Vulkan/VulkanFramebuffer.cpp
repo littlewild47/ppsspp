@@ -315,6 +315,7 @@ static VkAttachmentLoadOp ConvertLoadAction(VKRRenderPassLoadAction action) {
 	case VKRRenderPassLoadAction::CLEAR:     return VK_ATTACHMENT_LOAD_OP_CLEAR;
 	case VKRRenderPassLoadAction::KEEP:      return VK_ATTACHMENT_LOAD_OP_LOAD;
 	case VKRRenderPassLoadAction::DONT_CARE: return VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	case VKRRenderPassLoadAction::NONE:      return VK_ATTACHMENT_LOAD_OP_NONE_EXT;
 	}
 	return VK_ATTACHMENT_LOAD_OP_DONT_CARE;  // avoid compiler warning
 }
@@ -323,6 +324,7 @@ static VkAttachmentStoreOp ConvertStoreAction(VKRRenderPassStoreAction action) {
 	switch (action) {
 	case VKRRenderPassStoreAction::STORE:     return VK_ATTACHMENT_STORE_OP_STORE;
 	case VKRRenderPassStoreAction::DONT_CARE: return VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	case VKRRenderPassStoreAction::NONE:      return VK_ATTACHMENT_STORE_OP_NONE_EXT;
 	}
 	return VK_ATTACHMENT_STORE_OP_DONT_CARE;  // avoid compiler warning
 }

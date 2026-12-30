@@ -933,6 +933,23 @@ void TextureCacheVulkan::LoadVulkanTextureLevel(TexCacheEntry &entry, uint8_t *w
 	TextureAlpha alphaResult = DecodeTextureLevel((u8 *)pixelData, decPitch, tfmt, clutformat, texaddr, level, bufw, texDecFlags);
 	entry.SetAlphaStatus(alphaResult, level);
 
+	// STV_PARTICULA_v1. Se decodifica aparte, en RAM: el destino es memoria de subida, lenta de leer. Con mipmaps no,
+	// porque un nivel chico desparrama el alfa mas alla de la caja.
+	if (level == 0) {
+		entry.stvCajas.reset();
+		StvParticula::St().texTot++;
+		if (alphaResult != TextureAlpha::Solid && entry.maxLevel == 0 && scaleFactor == 1 && !(entry.status & TexStatus::CLUT8_INDEXED) &&
+			w >= 16 && h >= 16 && w <= StvParticula::MAX_LADO && h <= StvParticula::MAX_LADO && bufw >= w && StvParticula::Modo() >= 0) {
+			const int paso = std::max(bufw, w);
+			tmpTexBufRearrange_.resize(paso * h);
+			DecodeTextureLevel((u8 *)tmpTexBufRearrange_.data(), paso * 4, tfmt, clutformat, texaddr, level, bufw, texDecFlags | TexDecodeFlags::EXPAND32);
+			auto cajas = std::make_shared<StvParticula::Cajas>();
+			cajas->Calcular(tmpTexBufRearrange_.data(), w, h, paso);
+			entry.stvCajas = std::move(cajas);
+			StvParticula::St().texSi++;
+		}
+	}
+
 	if (scaleFactor > 1) {
 		u32 fmt = dstFmt;
 		// CPU scaling reads from the destination buffer so we want cached RAM.

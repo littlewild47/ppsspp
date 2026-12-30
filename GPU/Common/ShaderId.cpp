@@ -85,7 +85,7 @@ void ComputeVertexShaderID(VShaderID *id_out, u32 vertType, bool useHWTransform,
 	bool vtypeHasNormal = (vertType & GE_VTYPE_NRM_MASK) != 0;
 	bool vtypeHasTexcoord = (vertType & GE_VTYPE_TC_MASK) != 0;
 
-	bool lmode = gstate.isUsingSecondaryColor() && gstate.isLightingEnabled() && !isModeThrough && !gstate.isModeClear();
+	bool lmode = gstate.isUsingSecondaryColor() && !gstate_c.stvSinEspecular && gstate.isLightingEnabled() && !isModeThrough && !gstate.isModeClear();
 	// Not with the 3D camera hacks, which move triangles out of the guard band (like VR, see GPU_Vulkan).
 	bool vertexRangeCulling = gstate_c.Use(GPU_USE_VS_RANGE_CULLING) && !gstate_c.cameraChanged &&
 		!isModeThrough && gstate_c.submitType == SubmitType::DRAW;  // neither hw nor sw spline/bezier. See #11692
@@ -332,7 +332,7 @@ void ComputeFragmentShaderID(FShaderID *id_out, const ComputedPipelineState &pip
 		// We only need one clear shader, so let's ignore the rest of the bits.
 		id.SetBit(FS_BIT_CLEARMODE);
 	} else {
-		bool lmode = gstate.isUsingSecondaryColor() && gstate.isLightingEnabled() && !isModeThrough;
+		bool lmode = gstate.isUsingSecondaryColor() && !gstate_c.stvSinEspecular && gstate.isLightingEnabled() && !isModeThrough;
 		bool enableFog = gstate.isFogEnabled() && !isModeThrough;
 		bool enableAlphaTest = gstate.isAlphaTestEnabled() && !IsAlphaTestTriviallyTrue();
 		bool enableColorTest = gstate.isColorTestEnabled() && !IsColorTestTriviallyTrue();

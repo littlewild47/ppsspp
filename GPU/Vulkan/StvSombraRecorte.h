@@ -225,16 +225,16 @@ inline void Sucio3D(u32 fbAddr, int stride, GEBufferFormat fmt, Caja c) {
 }
 
 // Copia through (sin blend) de una caja de TEXELS de la fuente a un rectangulo de PIXELES del destino.
-// clampEntera: src es la textura entera y esta en clamp (el filtro no lee fuera de src).
-inline void Copia(u32 srcAddr, int srcStride, int srcBpp, Caja src, bool clampEntera, u32 dstAddr, int dstStride, int dstBpp, Caja dst) {
+// clamp: por lado (izq, arriba, der, abajo), src llega al borde de la textura en clamp: el filtro no lee mas alla.
+// Los otros lados leen 1 texel fuera de src; si cae fuera del area, puede no ser negro: ensucia esa franja del destino.
+inline void Copia(u32 srcAddr, int srcStride, int srcBpp, Caja src, const bool clamp[4], u32 dstAddr, int dstStride, int dstBpp, Caja dst) {
 	int sx, sy, dx, dy;
 	Area *as = AreaDe(srcAddr, srcStride * srcBpp, &sx, &sy);
 	Area *ad = AreaDe(dstAddr, dstStride * dstBpp, &dx, &dy);
 	if (!ad) { Escritura(dstAddr, dstStride * dstBpp); return; }
 	const Caja s = { src.x1 * srcBpp + sx, src.y1 + sy, src.x2 * srcBpp + sx, src.y2 + sy };
 	const Caja d = { dst.x1 * dstBpp + dx, dst.y1 + dy, dst.x2 * dstBpp + dx, dst.y2 + dy };
-	const Caja s1 = clampEntera ? s : Caja{ s.x1 - srcBpp, s.y1 - 1, s.x2 + srcBpp, s.y2 + 1 };
-	if (!as || s.x2 <= s.x1 || s.y2 <= s.y1 || !Dentro(s1, as->rect) || !Dentro(d, ad->rect)) { Invalidar(*ad); return; }
+	if (!as || s.x2 <= s.x1 || s.y2 <= s.y1 || !Dentro(s, as->rect) || !Dentro(d, ad->rect)) { Invalidar(*ad); return; }
 	St().copias++;
 	const float kx = (d.x2 - d.x1) / (s.x2 - s.x1), ky = (d.y2 - d.y1) / (s.y2 - s.y1);   // bytes destino por byte fuente
 	const float kxp = kx * srcBpp / dstBpp;                                                    // pixeles destino por texel
@@ -243,6 +243,10 @@ inline void Copia(u32 srcAddr, int srcStride, int srcBpp, Caja src, bool clampEn
 	static std::vector<Caja> tiras;
 	as->Tiras(s, &tiras);
 	std::vector<Caja> nuevo;
+	if (!clamp[0] && s.x1 - srcBpp < as->rect.x1) nuevo.push_back(Caja{ d.x1, d.y1, std::ceil(d.x1 + mx), d.y2 });
+	if (!clamp[1] && s.y1 - 1 < as->rect.y1) nuevo.push_back(Caja{ d.x1, d.y1, d.x2, std::ceil(d.y1 + my) });
+	if (!clamp[2] && s.x2 + srcBpp > as->rect.x2) nuevo.push_back(Caja{ std::floor(d.x2 - mx), d.y1, d.x2, d.y2 });
+	if (!clamp[3] && s.y2 + 1 > as->rect.y2) nuevo.push_back(Caja{ d.x1, std::floor(d.y2 - my), d.x2, d.y2 });
 	for (const Caja &k : tiras) {
 		const Caja i = { std::max(k.x1, s.x1), std::max(k.y1, s.y1), std::min(k.x2, s.x2), std::min(k.y2, s.y2) };
 		if (i.x1 >= i.x2 || i.y1 >= i.y2) continue;

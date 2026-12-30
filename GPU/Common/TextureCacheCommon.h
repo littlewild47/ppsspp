@@ -26,6 +26,7 @@
 #include "Common/CommonTypes.h"
 #include "Common/MemoryUtil.h"
 #include "Core/System.h"
+#include "GPU/Common/StvParticula.h"
 #include "GPU/GPU.h"
 #include "GPU/GPUCommon.h"
 #include "GPU/Common/TextureDecoder.h"
@@ -197,6 +198,8 @@ struct TexCacheEntry {
 	int lastSyncDomain;
 	// Bytes of host memory the texture takes, set when it's built. See EstimateTexMemoryUsage.
 	u32 hostMemorySize = 0;
+	// STV_PARTICULA_v1: que texeles pueden verse segun el alfa. Null si la textura no sirve para recortar.
+	std::shared_ptr<const StvParticula::Cajas> stvCajas;
 
 	TextureAlpha GetAlphaStatus() const {
 		return (status & TexStatus::ALPHA_SOLID) ? TextureAlpha::Solid : TextureAlpha::Any;
@@ -230,7 +233,7 @@ struct TexCacheEntry {
 };
 
 // TODO: Work on shrinking it further.
-static_assert(sizeof(TexCacheEntry) <= 72, "TexCacheEntry is too big");
+static_assert(sizeof(TexCacheEntry) <= 72 + sizeof(std::shared_ptr<int>), "TexCacheEntry is too big");
 
 std::string TexStatusToString(TexStatus status);
 
@@ -425,6 +428,8 @@ public:
 	}
 
 	TextureApplyResult ApplyTexture(bool doBind);
+	// STV_PARTICULA_v1: las cajas de la textura que dejo puesta el ultimo ApplyTexture, o null.
+	const StvParticula::Cajas *StvCajasActuales() const { return stvCajasActuales_.get(); }
 	void ApplySampler(const TextureApplyResult &result, bool flatZ, bool pixelMapped);  // Should follow ApplyTexture
 
 	void Invalidate(u32 addr, int size, GPUInvalidationType type);
@@ -556,6 +561,7 @@ protected:
 	ShaderManagerCommon *shaderManager_;
 
 	bool clearCacheNextFrame_ = false;
+	std::shared_ptr<const StvParticula::Cajas> stvCajasActuales_;  // STV_PARTICULA_v1
 
 	int decimationCounter_ = 0;
 	int texelsScaledThisFrame_ = 0;
