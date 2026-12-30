@@ -130,6 +130,7 @@ void Compatibility::CheckSettings(IniFile &iniFile, const std::string &gameID) {
 	CheckSetting(iniFile, gameID, "StvOcioTotal", &flags_.StvOcioTotal);  // STV_GE_OCIO_v1
 	CheckSetting(iniFile, gameID, "StvZCompartido", &flags_.StvZCompartido);  // STV_ZCOMPARTIDO_v1
 	CheckSetting(iniFile, gameID, "StvPrimerOpaco", &flags_.StvPrimerOpaco);  // STV_DCLOAD_FIJO_v1
+	CheckSetting(iniFile, gameID, "StvCapas", &flags_.StvCapas);  // STV_CAPAS_v1
 	CheckSetting(iniFile, gameID, "StvFusionLuz", &flags_.StvFusionLuz);  // STV_FUSION_LUZ_v1
 	CheckSetting(iniFile, gameID, "FramerateHack30", &flags_.FramerateHack30);
 	CheckSetting(iniFile, gameID, "LimitFrameRateTo30", &flags_.LimitFrameRateTo30);

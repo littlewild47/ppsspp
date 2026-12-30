@@ -122,6 +122,13 @@ Draw2DPipelineInfo GenerateDraw2DCopyDepthFs(ShaderWriter &writer) {
 	};
 }
 
+Draw2DPipelineInfo GenerateDraw2DStvCapasFs(ShaderWriter &writer) {  // STV_CAPAS_v1
+	Draw2DPipelineInfo info = GenerateDraw2DCopyColorFs(writer);
+	info.tag = "draw2d_stv_capas";
+	info.stvCapas = true;
+	return info;
+}
+
 Draw2DPipelineInfo GenerateDraw2DEncodeDepthFs(ShaderWriter &writer) {
 	writer.SetFlags(ShaderWriterFlags::FS_WRITE_DEPTH);
 	writer.HighPrecisionFloat();
@@ -282,7 +289,11 @@ Draw2DPipeline *Draw2D::Create2DPipeline(std::function<Draw2DPipelineInfo (Shade
 	};
 	InputLayout *inputLayout = draw_->CreateInputLayout(desc);
 
-	BlendState *blend = draw_->CreateBlendState({ false, info.writeChannel == RASTER_COLOR ? 0xF : 0x0 });
+	BlendState *blend;
+	if (info.stvCapas)
+		blend = draw_->CreateBlendState({ true, 0x7, Draw::BlendFactor::ONE, Draw::BlendFactor::SRC_ALPHA, BlendOp::ADD, Draw::BlendFactor::ZERO, Draw::BlendFactor::ONE, BlendOp::ADD });
+	else
+		blend = draw_->CreateBlendState({ false, info.writeChannel == RASTER_COLOR ? 0xF : 0x0 });
 
 	DepthStencilStateDesc dsDesc{};
 	if (info.writeChannel == RASTER_DEPTH) {
@@ -415,6 +426,13 @@ Draw2DPipeline *FramebufferManagerCommon::Get2DPipeline(Draw2DShader shader) {
 			draw2DPipelineCopyDepth_ = draw2D_.Create2DPipeline(&GenerateDraw2DCopyDepthFs);
 		}
 		pipeline = draw2DPipelineCopyDepth_;
+		break;
+
+	case DRAW2D_STV_CAPAS:
+		if (!draw2DPipelineStvCapas_) {
+			draw2DPipelineStvCapas_ = draw2D_.Create2DPipeline(&GenerateDraw2DStvCapasFs);
+		}
+		pipeline = draw2DPipelineStvCapas_;
 		break;
 
 	case DRAW2D_ENCODE_R16_TO_DEPTH:

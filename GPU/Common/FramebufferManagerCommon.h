@@ -24,6 +24,7 @@
 
 #pragma once
 
+#include <functional>
 #include <algorithm>
 #include <cmath>  // STV_ESCALA_v1: floorf del redondeo de escala
 #include <vector>
@@ -298,6 +299,7 @@ enum class TempFBO {
 	MASK_COPY,
 	// The depth that draws with gstate_c.shaderDepthEqual test against.
 	DEPTH_COPY,
+	STV_CAPAS,  // STV_CAPAS_v1
 };
 
 inline Draw::DataFormat GEFormatToThin3D(GEBufferFormat geFormat) {
@@ -412,6 +414,11 @@ public:
 	void StvZNuevaFbo(Draw::Framebuffer *fbo) { for (auto v : vfbs_) if (v->fbo == fbo) StvZNueva(v); }
 	// STV_FUSION_LUZ_v1: ver FramebufferManagerCommon.cpp. Llamar justo antes de aplicar la textura del draw.
 	bool StvFusionarLuz(VirtualFramebuffer *tex);
+	// STV_CAPAS_v1
+	Draw::Framebuffer *StvCapasDestino(int modo, float *fx, float *fy);
+	void StvCapasEmpezar(Draw::Framebuffer *capa);
+	void StvCapasTerminar(Draw::Framebuffer *capa);
+	std::function<void()> stvAntesDeCambiar_;  // con el destino viejo todavia puesto
 
 	void RebindFramebuffer(const char *tag);
 	std::vector<const VirtualFramebuffer *> GetFramebufferList() const;
@@ -881,6 +888,7 @@ protected:
 	Draw2DPipeline *draw2DPipelineColorRect2Lin_ = nullptr;
 	Draw2DPipeline *draw2DPipelineColorSample0_ = nullptr;
 	Draw2DPipeline *draw2DPipelineCopyDepth_ = nullptr;
+	Draw2DPipeline *draw2DPipelineStvCapas_ = nullptr;
 	Draw2DPipeline *draw2DPipelineEncodeDepth_ = nullptr;
 	Draw2DPipeline *draw2DPipeline565ToDepth_ = nullptr;
 	Draw2DPipeline *draw2DPipeline565ToDepthDeswizzle_ = nullptr;

@@ -174,6 +174,10 @@ void DrawEngineVulkan::DeviceRestore(Draw::DrawContext *draw) {
 }
 
 static int stvVary = 1;    // STV_VARYINGS_v1
+// STV_CAPAS_v1
+static int stvCapas = 0, stvCapasMin = 40, stvCapasLog = 0;
+static struct { int tramos, hechos, rotos, sinDestino; double area, areaHecha; } stvCapasSt;
+
 void DrawEngineVulkan::BeginFrame() {
 	DrawEngineCommon::BeginFrame();
 	if (!invalidationCallbackInstalled_) {
@@ -195,6 +199,18 @@ void DrawEngineVulkan::BeginFrame() {
 	{	// STV_PARTICULA_v1
 		StvParticula::Modo() = StvPropDef("debug.stv.particula", 1);
 		stvVary = StvPropDef("debug.stv.vary", 1);
+		stvCapas = StvPropDef("debug.stv.capas", -1);  // STV_CAPAS_v1
+		if (stvCapas < 0) stvCapas = PSP_CoreParameter().compat.flags().StvCapas ? 1 : 0;
+		stvCapasMin = StvPropDef("debug.stv.capasmin", 40);
+		stvCapasLog = StvPropInt("debug.stv.capaslog");
+		static int nc = 0;
+		if (stvCapasLog && ++nc >= 60) {
+			const auto &c = stvCapasSt;
+			STV_LOG("STVCAPAS modo=%d por cuadro: tramos %.1f, en destino chico %.1f, rotos %.1f, sin destino %.1f; pantallas %.1f, de ellas chicas %.1f", stvCapas,
+				c.tramos / 60.0, c.hechos / 60.0, c.rotos / 60.0, c.sinDestino / 60.0, c.area / 60.0, c.areaHecha / 60.0);
+			nc = 0;
+			stvCapasSt = {};
+		}
 		static int n = 0;
 		StvParticula::Stats &s = StvParticula::St();
 		if (++n >= 120) {
@@ -316,6 +332,133 @@ void DrawEngineVulkan::StvVaryings() {
 		gstate_c.stvSinEspecular = sinEsp;
 		gstate_c.Dirty(DIRTY_VERTEXSHADER_STATE | DIRTY_FRAGMENTSHADER_STATE);
 	}
+}
+
+// ===== STV_CAPAS_v1 (arco CoO, 2026-12-30) =========================================================
+// El fuego y el humo de God of War son decenas de mezclas seguidas, al final de la escena, que pintan 8-14 pantallas por
+// cuadro sin escribir profundidad. Un tramo asi se dibuja en un destino mas chico (negro, alfa 1) contra la profundidad
+// reducida y se compone de una vez: suma (SRC_ALPHA, ONE) acumula color; humo (SRC_ALPHA, ONE_MINUS_SRC_ALPHA) ademas
+// multiplica el alfa por 1-a, y el resultado es color + cuadro * alfa. Los comandos se graban en su lugar y se mudan
+// recien al terminar el tramo: si algo cierra el pase antes, queda como siempre.
+// debug.stv.capas: sin poner = la lista StvCapas del compat.ini; 0 apagado, 1 = resolucion de la PSP, 10-94 = % de la del cuadro. debug.stv.capasmin: decimas de
+// pantalla que tiene que pintar el tramo para que valga el corte. debug.stv.capaslog=1: cuenta.
+
+bool DrawEngineVulkan::StvCapaCandidato(GEPrimitiveType prim) const {
+	if (prim != GE_PRIM_TRIANGLES && prim != GE_PRIM_TRIANGLE_STRIP && prim != GE_PRIM_TRIANGLE_FAN) return false;
+	if (gstate.isModeThrough() || gstate.isModeClear() || !gstate.isAlphaBlendEnabled()) return false;
+	if (gstate.getBlendEq() != GE_BLENDMODE_MUL_AND_ADD || gstate.getBlendFuncA() != GE_SRCBLEND_SRCALPHA) return false;
+	if (gstate.getBlendFuncB() != GE_DSTBLEND_INVSRCALPHA && !(gstate.getBlendFuncB() == GE_DSTBLEND_FIXB && gstate.getFixB() == 0xFFFFFF)) return false;
+	return !gstate.isLogicOpEnabled() && !gstate.isStencilTestEnabled() && !(gstate.isDepthTestEnabled() && gstate.isDepthWriteEnabled());
+}
+
+void DrawEngineVulkan::StvCapaAntes(GEPrimitiveType prim, VulkanRenderManager *rm) {
+	const bool cand = stvCapas > 0 && StvAbActivo() && StvCapaCandidato(prim);
+	if (cand && rm->StvCapaVigente()) return;
+	if (!cand && rm->StvCapaVigente()) StvCapaCerrar(rm);
+	if (!cand) { rm->StvCapaAnular(); return; }
+	rm->StvCapaAbrir();
+	stvCapaArea_ = 0.0;
+	stvCapaHumo_.clear();
+}
+
+// Area en pantalla de los triangulos, recortada al scissor por su caja. Alcanza con saber si pasa del minimo.
+void DrawEngineVulkan::StvCapaMedir(const CpuClip &clip, int vertexCount) {
+	if (!stvCapasLog && stvCapaArea_ * 10.0 >= stvCapasMin) return;
+	const float *m = gstate_c.worldviewproj;
+	const float sx = gstate.getViewportXScale(), sy = gstate.getViewportYScale();
+	const float cx = gstate.getViewportXCenter() - gstate.getOffsetX(), cy = gstate.getViewportYCenter() - gstate.getOffsetY();
+	const float X1 = gstate.getScissorX1(), Y1 = gstate.getScissorY1(), X2 = gstate.getScissorX2() + 1, Y2 = gstate.getScissorY2() + 1;
+	double area = 0.0;
+	// Una muestra pareja de hasta 16 triangulos por dibujo: esto corre en el hilo del GE, que es el mas cargado.
+	const int paso = std::max(1, vertexCount / 3 / 16) | 1;   // impar: no cae siempre en la misma mitad de los rectangulos
+	for (int t = 0; t + 2 < vertexCount; t += 3 * paso) {
+		float x[3], y[3];
+		bool ok = true;
+		for (int i = 0; i < 3 && ok; i++) {
+			const float *p = (const float *)(decoded_ + decIndex_[t + i] * clip.fmt.stride + clip.fmt.posoff);
+			const float w = p[0] * m[3] + p[1] * m[7] + p[2] * m[11] + m[15];
+			ok = w > 1e-6f;
+			x[i] = (p[0] * m[0] + p[1] * m[4] + p[2] * m[8] + m[12]) * sx / w + cx;
+			y[i] = (p[0] * m[1] + p[1] * m[5] + p[2] * m[9] + m[13]) * sy / w + cy;
+		}
+		if (!ok) continue;
+		const float bx1 = std::min(x[0], std::min(x[1], x[2])), bx2 = std::max(x[0], std::max(x[1], x[2]));
+		const float by1 = std::min(y[0], std::min(y[1], y[2])), by2 = std::max(y[0], std::max(y[1], y[2]));
+		const float cw = std::min(bx2, X2) - std::max(bx1, X1), ch = std::min(by2, Y2) - std::max(by1, Y1);
+		const float caja = (bx2 - bx1) * (by2 - by1);
+		if (!(cw > 0.0f && ch > 0.0f && caja > 0.0f)) continue;
+		area += 0.5 * fabsf((x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0])) * (cw * ch / caja);
+	}
+	stvCapaArea_ += area * paso / (480.0 * 272.0);
+}
+
+void DrawEngineVulkan::StvCapaDespues(VulkanRenderManager *rm) {
+	if (!stvCapas) return;
+	if (!rm->StvCapaSumar()) return;
+	const VulkanPipelineRasterStateKey &k = pipelineKey_;
+	const bool suma = k.destColor == VK_BLEND_FACTOR_ONE, humo = k.destColor == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+	const bool ok = lastPipeline_ && k.blendEnable && k.srcColor == VK_BLEND_FACTOR_SRC_ALPHA && (suma || humo) && k.blendOpColor == VK_BLEND_OP_ADD &&
+		k.blendOpAlpha == VK_BLEND_OP_ADD && k.srcAlpha == VK_BLEND_FACTOR_ZERO && k.destAlpha == VK_BLEND_FACTOR_ONE && (k.colorWriteMask & 7) == 7 &&
+		!k.depthWriteEnable && !k.stencilTestEnable && !k.logicOpEnable && k.depthCompareOp != VK_COMPARE_OP_EQUAL &&
+		!fboTexBound_ && boundSecondary_ == VK_NULL_HANDLE && !gstate_c.textureIsFramebuffer;
+	if (!ok) {
+		stvCapasSt.rotos++;
+		if (stvCapasLog >= 2)
+			STV_LOG("STVCAPAS roto: blend=%d %d/%d a %d/%d mask=%x zw=%d st=%d zf=%d sec=%d texfb=%d", (int)k.blendEnable, (int)k.srcColor, (int)k.destColor, (int)k.srcAlpha, (int)k.destAlpha, (int)k.colorWriteMask,
+				(int)k.depthWriteEnable, (int)k.stencilTestEnable, (int)k.depthCompareOp, boundSecondary_ != VK_NULL_HANDLE, gstate_c.textureIsFramebuffer);
+		rm->StvCapaAnular();
+		return;
+	}
+	if (humo) {
+		for (const StvCapaHumo &h : stvCapaHumo_)
+			if (h.pipeline == lastPipeline_) return;
+		stvCapaHumo_.push_back(stvUltimo_);
+	}
+}
+
+// God of War pasa del fuego a otro destino (el bloom): el tramo se cierra ahi, no en el dibujo siguiente.
+void DrawEngineVulkan::StvCapaEnganchar() {
+	framebufferManager_->stvAntesDeCambiar_ = [this]() {
+		VulkanRenderManager *rm = (VulkanRenderManager *)draw_->GetNativeObject(Draw::NativeObject::RENDER_MANAGER);
+		if (!stvCapas || numDrawVerts_ || !rm->StvCapaVigente()) return;
+		StvCapaCerrar(rm);
+		rm->StvCapaAnular();
+	};
+}
+
+void DrawEngineVulkan::StvCapaCerrar(VulkanRenderManager *rm) {
+	stvCapasSt.tramos++;
+	stvCapasSt.area += stvCapaArea_;
+	if (stvCapasLog >= 3) {
+		static int n = 0, flip = 0;
+		if (gpuStats.totals.numFlips != flip) { flip = gpuStats.totals.numFlips; n = flip % 60 == 0 ? 40 : 0; }
+		if (n > 0 && n--) STV_LOG("STVCAPAS tramo: %d dibujos, %.2f pantallas, humo %d; lo corta fb=%06x through=%d clear=%d ab=%d %d/%d/%d fix %06x/%06x st=%d zt=%d f%d zw=%d prim=%d", rm->StvCapaDraws(), stvCapaArea_, (int)stvCapaHumo_.size(),
+			gstate.getFrameBufRawAddress(), gstate.isModeThrough(), gstate.isModeClear(), gstate.isAlphaBlendEnabled(), (int)gstate.getBlendFuncA(), (int)gstate.getBlendFuncB(), (int)gstate.getBlendEq(), gstate.getFixA(), gstate.getFixB(),
+			gstate.isStencilTestEnabled(), gstate.isDepthTestEnabled(), (int)gstate.getDepthTestFunction(), gstate.isDepthWriteEnabled(), (int)prevPrim_);
+	}
+	if (stvCapaArea_ * 10.0 < stvCapasMin) return;
+	float fx, fy;
+	Draw::Framebuffer *capa = framebufferManager_->StvCapasDestino(stvCapas, &fx, &fy);
+	std::vector<std::pair<VKRGraphicsPipeline *, VKRGraphicsPipeline *>> cambios;
+	bool listo = capa != nullptr;
+	for (const StvCapaHumo &h : stvCapaHumo_) {
+		if (!listo) break;
+		VulkanPipelineRasterStateKey k = h.key;
+		k.destAlpha = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+		k.colorWriteMask = 0xF;
+		VulkanPipeline *p = h.pipeline ? pipelineManager_->GetOrCreatePipeline(rm, shaderManager_, pipelineLayout_, k, &h.fmt, h.vs, h.fs, h.hw, 0, 0, false) : nullptr;
+		if (!p || !p->pipeline) listo = false;
+		else cambios.push_back({ h.pipeline->pipeline, p->pipeline });
+	}
+	if (!listo || !rm->StvCapaCortar()) { stvCapasSt.sinDestino++; return; }
+	framebufferManager_->StvCapasEmpezar(capa);
+	rm->StvCapaPegar(fx, fy, cambios);
+	framebufferManager_->StvCapasTerminar(capa);
+	lastPipeline_ = nullptr;
+	gstate_c.Dirty(DIRTY_BLEND_STATE | DIRTY_VIEWPORTSCISSOR_STATE | DIRTY_RASTER_STATE | DIRTY_DEPTHSTENCIL_STATE | DIRTY_VERTEXSHADER_STATE | DIRTY_FRAGMENTSHADER_STATE);
+	if (gstate.isTextureMapEnabled()) gstate_c.Dirty(DIRTY_TEXTURE_IMAGE);
+	stvCapasSt.hechos++;
+	stvCapasSt.areaHecha += stvCapaArea_;
 }
 
 // ===== STV_PARTICULA_v1 (GPU/Common/StvParticula.h) ================================================
@@ -899,6 +1042,7 @@ void DrawEngineVulkan::Flush() {
 
 	PROFILE_THIS_SCOPE("flush");
 	GEPrimitiveType prim = prevPrim_;
+	StvCapaAntes(prim, renderManager);  // STV_CAPAS_v1
 
 	// Always use software for flat shading to fix the provoking index
 	// if the provoking vertex extension is not available.
@@ -1051,6 +1195,7 @@ void DrawEngineVulkan::Flush() {
 
 		if (stvParticula) {  // STV_PARTICULA_v1
 			if (prim == GE_PRIM_TRIANGLES) StvParticulaRecortar(&cpuClip, &vertexCount);
+			if (prim == GE_PRIM_TRIANGLES && renderManager->StvCapaVigente()) StvCapaMedir(cpuClip, vertexCount);  // STV_CAPAS_v1
 			stvSubirCpuLit();
 			const VkDeviceSize size = cpuClip.numVerts * cpuClip.fmt.stride;
 			u8 *dest = (u8 *)pushVertex_->Allocate(size, 4, &vbuf, &vbOffset);
@@ -1070,6 +1215,7 @@ void DrawEngineVulkan::Flush() {
 			shaderManager_->GetShaderIDs(prim, dec_->VertexType(), &vshaderID, &fshaderID, pipelineState_, true, cpuClip.ShaderFlags(clipInfoFlags_));
 			_dbg_assert_msg_(vshaderID.Bit(VS_BIT_USE_HW_TRANSFORM) == true, "Bad vshader ID");
 			VulkanPipeline *pipeline = pipelineManager_->GetOrCreatePipeline(renderManager, shaderManager_, pipelineLayout_, pipelineKey_, &cpuClip.fmt, vshaderID, fshaderID, true, 0, framebufferManager_->GetMSAALevel(), false);
+			if (stvCapas) stvUltimo_ = { pipeline, pipelineKey_, cpuClip.fmt, vshaderID, fshaderID, true };  // STV_CAPAS_v1
 			if (!pipeline || !pipeline->pipeline) {
 				// Already logged, let's bail out.
 				ResetAfterSkippedDraw();
@@ -1249,6 +1395,7 @@ void DrawEngineVulkan::Flush() {
 			c.numVerts = numDecodedVerts_;
 			StvParticulaRecortar(&c, &vertexCount);
 			stvNumVerts = c.numVerts;
+			if (renderManager->StvCapaVigente()) StvCapaMedir(c, vertexCount);  // STV_CAPAS_v1
 		}
 		StvVaryings();
 
@@ -1306,6 +1453,7 @@ void DrawEngineVulkan::Flush() {
 				shaderManager_->GetShaderIDs(prim, dec_->VertexType(), &vshaderID, &fshaderID, pipelineState_, false, clipInfoFlags_);
 				_dbg_assert_msg_(vshaderID.Bit(VS_BIT_USE_HW_TRANSFORM) == false, "Bad vshader ID");
 				VulkanPipeline *pipeline = pipelineManager_->GetOrCreatePipeline(renderManager, shaderManager_, pipelineLayout_, pipelineKey_, &dec_->decFmt, vshaderID, fshaderID, false, 0, framebufferManager_->GetMSAALevel(), false);
+				if (stvCapas) stvUltimo_ = { pipeline, pipelineKey_, dec_->decFmt, vshaderID, fshaderID, false };  // STV_CAPAS_v1
 				if (!pipeline || !pipeline->pipeline) {
 					// Already logged, let's bail out.
 					ResetAfterSkippedDraw();
@@ -1440,6 +1588,8 @@ void DrawEngineVulkan::Flush() {
 			}
 		}
 	}
+
+	StvCapaDespues(renderManager);  // STV_CAPAS_v1
 
 	ResetAfterDrawInline();
 

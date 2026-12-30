@@ -1337,7 +1337,67 @@ bool VulkanRenderManager::StvVolverAlPaso(VKRFramebuffer *anterior, VKRFramebuff
 	return true;
 }
 
+// STV_CAPAS_v1
+bool VulkanRenderManager::StvCapaCortar() {
+	if (!StvCapaVigente() || stvCapaDraws_ == stvCapaDraws0_ || stvCapaDesde_ > curRenderStep_->commands.size())
+		return false;
+	auto &cmds = curRenderStep_->commands;
+	for (size_t i = stvCapaDesde_; i < cmds.size(); i++)
+		if (cmds[i].cmd == VKRRenderCommand::CLEAR) return false;
+	stvCapaCola_.clear();
+	// El tramo hereda el estado puesto antes.
+	int ultimo[(int)VKRRenderCommand::NUM_RENDER_COMMANDS];
+	for (int &u : ultimo) u = -1;
+	for (size_t i = 0; i < stvCapaDesde_; i++) ultimo[(int)cmds[i].cmd] = (int)i;
+	for (VKRRenderCommand c : { VKRRenderCommand::BIND_GRAPHICS_PIPELINE, VKRRenderCommand::VIEWPORT, VKRRenderCommand::SCISSOR, VKRRenderCommand::STENCIL, VKRRenderCommand::BLEND, VKRRenderCommand::PUSH_CONSTANTS })
+		if (ultimo[(int)c] >= 0) stvCapaCola_.push_back(cmds[ultimo[(int)c]]);
+	for (size_t i = stvCapaDesde_; i < cmds.size(); i++) stvCapaCola_.push_back(cmds[i]);
+	stvCapaColaDraws_ = stvCapaDraws_ - stvCapaDraws0_;
+	stvCapaColaDepth_ = curRenderStep_->render.stvDepthBits;
+	cmds.resize(stvCapaDesde_);
+	curRenderStep_->render.numDraws = stvCapaDraws0_;
+	stvCapaPaso_ = nullptr;
+	return true;
+}
+
+void VulkanRenderManager::StvCapaPegar(float fx, float fy, const std::vector<std::pair<VKRGraphicsPipeline *, VKRGraphicsPipeline *>> &cambios) {
+	_dbg_assert_(curRenderStep_ && curRenderStep_->stepType == VKRStepType::RENDER);
+	for (VkRenderData d : stvCapaCola_) {
+		switch (d.cmd) {
+		case VKRRenderCommand::BIND_GRAPHICS_PIPELINE:
+			for (const auto &c : cambios)
+				if (c.first == d.graphics_pipeline.pipeline) { d.graphics_pipeline.pipeline = c.second; break; }
+			pipelinesToCheck_.push_back(d.graphics_pipeline.pipeline);
+			break;
+		case VKRRenderCommand::VIEWPORT:
+			d.viewport.vp.x *= fx; d.viewport.vp.width *= fx;
+			d.viewport.vp.y *= fy; d.viewport.vp.height *= fy;
+			curStepHasViewport_ = true;
+			break;
+		case VKRRenderCommand::SCISSOR:
+		{
+			VkRect2D &r = d.scissor.scissor;
+			const int x1 = std::min((int)(r.offset.x * fx), curWidth_ - 1), y1 = std::min((int)(r.offset.y * fy), curHeight_ - 1);
+			const int x2 = std::min((int)ceilf((r.offset.x + (int)r.extent.width) * fx), curWidth_), y2 = std::min((int)ceilf((r.offset.y + (int)r.extent.height) * fy), curHeight_);
+			r.offset = { x1, y1 };
+			r.extent = { (uint32_t)std::max(0, x2 - x1), (uint32_t)std::max(0, y2 - y1) };
+			curStepHasScissor_ = true;
+			break;
+		}
+		default:
+			break;
+		}
+		curRenderStep_->commands.push_back(d);
+	}
+	curRenderStep_->render.numDraws += stvCapaColaDraws_;
+	curRenderStep_->render.stvDepthBits |= stvCapaColaDepth_;
+	curPipelineFlags_ |= PipelineFlags::USES_DEPTH_STENCIL;
+	curRenderArea_.SetRect(0, 0, curWidth_, curHeight_);
+	stvCapaCola_.clear();
+}
+
 void VulkanRenderManager::EndCurRenderStep() {
+	stvCapaPaso_ = nullptr;  // STV_CAPAS_v1
 	if (!curRenderStep_)
 		return;
 

@@ -800,6 +800,7 @@ VirtualFramebuffer *FramebufferManagerCommon::DoSetRenderFrameBuffer(Framebuffer
 
 		// We already have it!
 	} else if (vfb != currentRenderVfb_) {
+		if (stvAntesDeCambiar_ && currentRenderVfb_) stvAntesDeCambiar_();  // STV_CAPAS_v1
 		// Use it as a render target.
 		DEBUG_LOG(Log::FrameBuf, "Switching render target to FBO for %08x: %d x %d x %d ", vfb->fb_address, vfb->width, vfb->height, vfb->fb_format);
 		vfb->usageFlags |= FB_USAGE_RENDER_COLOR;
@@ -1314,6 +1315,36 @@ void FramebufferManagerCommon::DestroyFramebuf(VirtualFramebuffer *v) {
 // A pasa a usar la imagen de B y B la de A. Todo lo que el juego dibuja despues en A sigue en ese pase. B queda con el
 // contenido viejo de A: en este juego nadie lee B despues del multiplicado (al cuadro siguiente se llena entero).
 // Condiciones (cada una con su razon): ver abajo. Por juego (StvFusionLuz) o prop debug.stv.cmr.fusion (0/1).
+// STV_CAPAS_v1: el destino chico de las capas transparentes. modo 1 = la resolucion de la PSP; 10-99 = % de la del cuadro.
+Draw::Framebuffer *FramebufferManagerCommon::StvCapasDestino(int modo, float *fx, float *fy) {
+	const VirtualFramebuffer *v = currentRenderVfb_;
+	if (!v || !v->fbo || !useBufferedRendering_ || v->fbo->MultiSampleLevel() != 0 || v->fbo->Layers() != 1 || !draw_->GetDeviceCaps().fragmentShaderDepthWriteSupported)
+		return nullptr;
+	int W, H;
+	draw_->GetFramebufferDimensions(v->fbo, &W, &H);
+	const float f = modo >= 10 ? modo * 0.01f : 1.0f / v->renderScaleFactor;
+	const int w = (int)ceilf(W * f), h = (int)ceilf(H * f);
+	if (f >= 0.95f || w < 64 || h < 64)
+		return nullptr;
+	*fx = (float)w / W;
+	*fy = (float)h / H;
+	return GetTempFBO(TempFBO::STV_CAPAS, w, h);
+}
+
+void FramebufferManagerCommon::StvCapasEmpezar(Draw::Framebuffer *capa) {
+	Draw::Framebuffer *fbo = currentRenderVfb_->fbo;
+	// Negro y alfa 1: el alfa acumula cuanto deja pasar el humo.
+	draw_->BindFramebufferAsRenderTarget(capa, { Draw::RPAction::CLEAR, Draw::RPAction::DONT_CARE, Draw::RPAction::DONT_CARE, 0xFF000000, 0.0f, 0 }, "stv_capas");
+	BlitUsingRaster(fbo, 0.0f, 0.0f, (float)fbo->Width(), (float)fbo->Height(), capa, 0.0f, 0.0f, (float)capa->Width(), (float)capa->Height(), false, 1.0f, Get2DPipeline(DRAW2D_COPY_DEPTH), "stv_capas");
+}
+
+void FramebufferManagerCommon::StvCapasTerminar(Draw::Framebuffer *capa) {
+	Draw::Framebuffer *fbo = currentRenderVfb_->fbo;
+	draw_->InvalidateFramebuffer(Draw::FB_INVALIDATION_STORE, Draw::Aspect::DEPTH_BIT | Draw::Aspect::STENCIL_BIT);
+	BlitUsingRaster(capa, 0.0f, 0.0f, (float)capa->Width(), (float)capa->Height(), fbo, 0.0f, 0.0f, (float)fbo->Width(), (float)fbo->Height(), true, 1.0f, Get2DPipeline(DRAW2D_STV_CAPAS), "stv_capas_c");
+	RebindFramebuffer("stv_capas_c");
+}
+
 bool FramebufferManagerCommon::StvFusionarLuz(VirtualFramebuffer *tex) {
 	static int modo = -2;
 	if (modo == -2) modo = StvPropDef("debug.stv.cmr.fusion", -1);
@@ -4051,6 +4082,7 @@ static const char *TempFBOReasonToString(TempFBO reason) {
 	case TempFBO::SAMPLE0: return "sample0";
 	case TempFBO::MASK_COPY: return "mask_copy";
 	case TempFBO::DEPTH_COPY: return "depth_copy";
+	case TempFBO::STV_CAPAS: return "stv_capas";
 	default: break;
 	}
 	return "";
@@ -4094,7 +4126,7 @@ Draw::Framebuffer *FramebufferManagerCommon::GetTempFBO(TempFBO reason, u16 w, u
 		return it->second.fbo;
 	}
 
-	bool z_stencil = reason == TempFBO::STENCIL || reason == TempFBO::DEPTH_SHIFT || reason == TempFBO::DEPTH_COPY;
+	bool z_stencil = reason == TempFBO::STENCIL || reason == TempFBO::DEPTH_SHIFT || reason == TempFBO::DEPTH_COPY || reason == TempFBO::STV_CAPAS;
 	char name[128];
 	// STV_ESCALA_v1: cast al %d — es solo el nombre del FBO, cosmetico.
 	snprintf(name, sizeof(name), "tempfbo_%s_%dx%d", TempFBOReasonToString(reason), (int)(w / renderScaleFactor_), (int)(h / renderScaleFactor_));
@@ -4683,6 +4715,7 @@ void FramebufferManagerCommon::ReleasePipelines() {
 	DoRelease(draw2DPipelineColorRect2Lin_);
 	DoRelease(draw2DPipelineColorSample0_);
 	DoRelease(draw2DPipelineCopyDepth_);
+	DoRelease(draw2DPipelineStvCapas_);
 	DoRelease(draw2DPipelineEncodeDepth_);
 	DoRelease(draw2DPipeline565ToDepth_);
 	DoRelease(draw2DPipeline565ToDepthDeswizzle_);
@@ -4935,7 +4968,7 @@ void FramebufferManagerCommon::BlitUsingRaster(
 		draw_->BindFramebufferAsTexture(src, 0, pipeline->info.readChannel == RASTER_COLOR ? Draw::Aspect::COLOR_BIT : Draw::Aspect::DEPTH_BIT, Draw::ALL_LAYERS);
 	}
 
-	if (destX1 == 0.0f && destY1 == 0.0f && destX2 >= destW && destY2 >= destH) {
+	if (destX1 == 0.0f && destY1 == 0.0f && destX2 >= destW && destY2 >= destH && !pipeline->info.stvCapas) {
 		// We overwrite the whole channel of the framebuffer, so we can invalidate the current contents.
 		draw_->InvalidateFramebuffer(Draw::FB_INVALIDATION_LOAD, pipeline->info.writeChannel == RASTER_COLOR ? Draw::Aspect::COLOR_BIT : Draw::Aspect::DEPTH_BIT);
 	}

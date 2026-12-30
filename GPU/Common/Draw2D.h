@@ -16,6 +16,7 @@ struct Draw2DVertex {
 enum Draw2DShader {
 	DRAW2D_COPY_COLOR,
 	DRAW2D_COPY_DEPTH,
+	DRAW2D_STV_CAPAS,
 	DRAW2D_ENCODE_R16_TO_DEPTH,
 	DRAW2D_565_TO_DEPTH,
 	DRAW2D_565_TO_DEPTH_DESWIZZLE,
@@ -42,6 +43,7 @@ struct Draw2DPipelineInfo {
 	RasterChannel writeChannel;
 	Slice<SamplerDef> samplers;
 	bool readSamples = false;  // Binds the source with BindFramebufferSamplesAsTexture.
+	bool stvCapas = false;  // STV_CAPAS_v1: color + destino * alfa, sin tocar el alfa del destino.
 };
 
 extern const UniformDef g_draw2Duniforms[2];

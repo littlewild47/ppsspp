@@ -85,6 +85,7 @@ struct CompatFlags {
 	bool StvOcioTotal;     // STV_GE_OCIO_v1 nivel 3: esperar la pasada del GE en todo ocio
 	bool StvZCompartido;   // STV_ZCOMPARTIDO_v1: framebuffers con el mismo depth de la PSP comparten la imagen de depth
 	bool StvPrimerOpaco;   // STV_DCLOAD_FIJO_v1: el primer draw opaco que cubre el pase evita cargar el color viejo
+	bool StvCapas;         // STV_CAPAS_v1: fuego y humo a la resolucion de la PSP
 	bool StvFusionLuz;     // STV_FUSION_LUZ_v1: el multiplicado del cuadro por un buffer de luz se hace en el pase de luz
 	bool FramerateHack30;
 	bool LimitFrameRateTo30;

@@ -346,6 +346,19 @@ public:
 	// de render de `anterior`, borra el actual y retoma el anterior (como el "eliminate dupes" de upstream, pero
 	// restaurando las banderas de pipeline del paso y su area). Devuelve false sin tocar nada si no se puede.
 	bool StvVolverAlPaso(VKRFramebuffer *anterior, VKRFramebuffer *actual);
+	// STV_CAPAS_v1 (GPU/Vulkan/DrawEngineVulkan.cpp): los comandos de un tramo de dibujos del paso actual se pueden sacar y
+	// volver a grabar en otro destino, escalados. Si el paso se cierra antes, el tramo queda donde estaba.
+	bool StvCapaVigente() const { return curRenderStep_ && stvCapaPaso_ == curRenderStep_ && curRenderStep_->render.numDraws == stvCapaDraws_; }
+	void StvCapaAbrir() { stvCapaPaso_ = curRenderStep_; stvCapaDesde_ = curRenderStep_->commands.size(); stvCapaDraws0_ = stvCapaDraws_ = curRenderStep_->render.numDraws; }
+	bool StvCapaSumar() {  // true si este dibujo mando algo
+		if (!curRenderStep_ || stvCapaPaso_ != curRenderStep_ || curRenderStep_->render.numDraws == stvCapaDraws_) return false;
+		stvCapaDraws_ = curRenderStep_->render.numDraws;
+		return true;
+	}
+	void StvCapaAnular() { stvCapaPaso_ = nullptr; }
+	bool StvCapaCortar();
+	int StvCapaDraws() const { return stvCapaDraws_ - stvCapaDraws0_; }
+	void StvCapaPegar(float fx, float fy, const std::vector<std::pair<VKRGraphicsPipeline *, VKRGraphicsPipeline *>> &cambios);
 	bool StvPasoSinDraws() const { return curRenderStep_ && curRenderStep_->stepType == VKRStepType::RENDER && curRenderStep_->render.numDraws == 0; }
 	void StvPrimerDraw(const char *desc) {
 		if (StvPasoSinDraws() && !curRenderStep_->render.stvPrimero[0]) { strncpy(curRenderStep_->render.stvPrimero, desc, sizeof(curRenderStep_->render.stvPrimero) - 1); curRenderStep_->render.stvPrimero[sizeof(curRenderStep_->render.stvPrimero) - 1] = 0; }
@@ -711,6 +724,13 @@ private:
 	VkRect2D curScissor_{};      // STV (area)
 	VkRect2D stvBbox_{};          // STV (area): caja del proximo draw
 	bool stvBboxPend_ = false;
+	// STV_CAPAS_v1
+	VKRStep *stvCapaPaso_ = nullptr;
+	size_t stvCapaDesde_ = 0;
+	int stvCapaDraws0_ = 0, stvCapaDraws_ = 0;
+	std::vector<VkRenderData> stvCapaCola_;
+	int stvCapaColaDraws_ = 0;
+	uint8_t stvCapaColaDepth_ = 0;
 
 	std::vector<VKRStep *> steps_;
 	std::vector<VKRSwapchain *> extraSwapchains_;

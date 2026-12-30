@@ -43,6 +43,7 @@
 #include "GPU/Common/GPUStateUtils.h"
 #include "GPU/Vulkan/StateMappingVulkan.h"
 #include "GPU/Vulkan/VulkanRenderManager.h"
+#include "GPU/Common/ShaderId.h"
 
 struct DecVtxFormat;
 struct UVScale;
@@ -93,6 +94,7 @@ public:
 	}
 	void SetFramebufferManager(FramebufferManagerVulkan *fbManager) {
 		framebufferManager_ = fbManager;
+		if (fbManager) StvCapaEnganchar();  // STV_CAPAS_v1
 	}
 
 	void DeviceLost() override;
@@ -145,6 +147,17 @@ private:
 	std::vector<u16> stvParticulaDe_;  // de que vertice se copio cada uno nuevo
 	bool StvParticulaCandidato(GEPrimitiveType prim) const;
 	void StvVaryings();  // STV_VARYINGS_v1
+	// STV_CAPAS_v1
+	struct StvCapaHumo { VulkanPipeline *pipeline; VulkanPipelineRasterStateKey key; DecVtxFormat fmt; VShaderID vs; FShaderID fs; bool hw; };
+	std::vector<StvCapaHumo> stvCapaHumo_;
+	StvCapaHumo stvUltimo_{};       // con que se armo lastPipeline_
+	double stvCapaArea_ = 0.0;      // pantallas de la PSP que pinta el tramo abierto
+	bool StvCapaCandidato(GEPrimitiveType prim) const;
+	void StvCapaAntes(GEPrimitiveType prim, class VulkanRenderManager *rm);
+	void StvCapaMedir(const CpuClip &clip, int vertexCount);
+	void StvCapaDespues(class VulkanRenderManager *rm);
+	void StvCapaCerrar(class VulkanRenderManager *rm);
+	void StvCapaEnganchar();
 	void StvParticulaRecortar(CpuClip *clip, int *vertexCount);  // STV_PARTICULA_v1: recorta decoded_/decIndex_
 	void StvSomSilueta(GEPrimitiveType prim, int vertexCount, bool useElements, class VulkanRenderManager *rm);
 	struct StvSomSub { int primero, cuenta, x1, y1, x2, y2; };
