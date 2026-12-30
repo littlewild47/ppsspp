@@ -183,6 +183,7 @@ namespace MIPSComp {
 		virtual void InvalidateCacheAt(u32 em_address, int length = 4) = 0;
 		// Recompiles every block a few times and logs how long it took. Only the IR JITs do it.
 		virtual void BenchmarkCompile() {}
+		virtual void StvPrecalentar() {}  // STV_RUTINAS_v1
 		// Invalidates every block not entirely inside one of the (address, size) ranges.
 		virtual void InvalidateCacheExcept(const std::vector<std::pair<u32, u32>> &keep) = 0;
 		// Drops every block whose guest code no longer matches what it was compiled from.

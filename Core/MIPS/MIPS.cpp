@@ -545,6 +545,7 @@ int MIPSState::RunLoopUntil(u64 globalTicks) {
 			downcount -= cycles;
 		}
 		ProcessPendingInvalidates();
+		jit->StvPrecalentar();  // STV_RUTINAS_v1
 		jit->RunLoopUntil(globalTicks);
 		break;
 

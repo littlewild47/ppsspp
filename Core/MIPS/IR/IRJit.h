@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <unordered_set>
+#include <string>
 #include <cstring>
 #include <unordered_map>
 
@@ -197,6 +199,7 @@ public:
 	void UpdateFCR31() override;
 	void GetStats(JitStats *stats) const override;
 	void BenchmarkCompile() override;
+	void StvPrecalentar() override;  // STV_RUTINAS_v1
 
 	void FlushProfile() override;
 
@@ -248,6 +251,17 @@ protected:
 	int changedCodeBlocks_ = 0;
 	// Time the compile phases (see JitCompileTimes).
 	bool benchmarking_ = false;
+
+	// STV_RUTINAS_v1
+	struct StvRutina { u32 inicio, bytes; u64 huella; };
+	void StvAnotar(u32 em_address);
+	void StvGuardar(bool esperar);
+	std::vector<StvRutina> stvRutinas_;
+	std::unordered_set<u64> stvVistas_;
+	std::string stvArchivo_;
+	size_t stvCursor_ = 0;
+	int stvNuevas_ = 0, stvModo_ = -1, stvLlenas_ = 0;
+	double stvGuardado_ = 0.0;
 
 	friend class IRJitDebugInterface;
 };

@@ -15,7 +15,12 @@
 // Official git repository and contact information can be found at
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
+#include <mutex>
+#include <thread>
 #include <unordered_map>
+#include "Common/StvProp.h"
+#include "Core/ELF/ParamSFO.h"
+#include "Core/System.h"
 #include "ppsspp_config.h"
 #include <set>
 #include <algorithm>
@@ -112,6 +117,7 @@ IRJit::IRJit(MIPSState *mipsState, bool compileToNative) : frontend_(mipsState->
 }
 
 IRJit::~IRJit() {
+	StvGuardar(true);
 }
 
 IRInterpreterJit::IRInterpreterJit(MIPSState *mipsState) : IRJit(mipsState, false) {}
@@ -387,6 +393,118 @@ void IRJit::Compile(u32 em_address) {
 		// Our assumptions are all wrong so it's clean-slate time.
 		TimedClearCache();
 		CompileBlock(em_address, instructions, mipsBytes);
+	}
+	StvAnotar(em_address);
+}
+
+// ===== STV_RUTINAS_v1 (arco CoO, 2026-12-30) ========================================================
+// La primera vez que un ataque o un efecto aparece, God of War estrena 200-650 rutinas en un cuadro y traducirlas lleva
+// 7-24 ms: el cuadro se atrasa. Se recuerda por juego que rutinas se tradujeron (direccion, largo y huella del codigo) y
+// en las partidas siguientes se traducen de a poco, una vez por cuadro y en el mismo punto seguro donde se procesan las
+// invalidaciones, solo si en la memoria esta exactamente ese codigo. No cambia que se ejecuta: solo cuando se traduce.
+// debug.stv.rutinas: 0 apagado, 1 encendido (defecto), 2 + cuenta.
+static const u32 STV_RUT_MAGIA = 0x31545253;   // SRT1
+static const size_t STV_RUT_MAX = 60000;
+
+static u64 StvClave(u32 inicio, u32 bytes, u64 huella) {
+	return huella ^ ((u64)inicio * 0x9E3779B97F4A7C15ull) ^ ((u64)bytes << 48);
+}
+
+void IRJit::StvAnotar(u32 em_address) {
+	if (stvModo_ < 1 || stvArchivo_.empty() || stvRutinas_.size() >= STV_RUT_MAX || blocks_.GetNumBlocks() == 0)
+		return;
+	const JitBlock *b = blocks_.GetBlock(blocks_.GetNumBlocks() - 1);
+	StvRutina r{};
+	b->GetRange(&r.inicio, &r.bytes);
+	r.huella = b->GetHash();
+	if (r.inicio != em_address || r.huella == 0 || !stvVistas_.insert(StvClave(r.inicio, r.bytes, r.huella)).second)
+		return;
+	stvRutinas_.push_back(r);
+	stvNuevas_++;
+}
+
+void IRJit::StvGuardar(bool esperar) {
+	if (!stvNuevas_ || stvArchivo_.empty())
+		return;
+	stvNuevas_ = 0;
+	static std::mutex candado;
+	auto escribir = [lista = stvRutinas_, ruta = stvArchivo_]() {
+		std::lock_guard<std::mutex> guarda(candado);
+		const Path destino(ruta), temporal(ruta + ".tmp");
+		FILE *f = File::OpenCFile(temporal, "wb");
+		if (!f)
+			return;
+		const u32 cab[2] = { STV_RUT_MAGIA, (u32)lista.size() };
+		bool ok = fwrite(cab, sizeof(cab), 1, f) == 1 && fwrite(lista.data(), sizeof(StvRutina), lista.size(), f) == lista.size();
+		ok = fclose(f) == 0 && ok;
+		if (!ok || !File::Rename(temporal, destino))
+			File::Delete(temporal);
+	};
+	if (esperar) escribir(); else std::thread(std::move(escribir)).detach();
+}
+
+void IRJit::StvPrecalentar() {
+	if (mips_->IsMediaEngine() || !compilerEnabled_ || stvModo_ == 0)
+		return;
+	if (stvArchivo_.empty()) {
+		stvModo_ = StvPropDef("debug.stv.rutinas", 1);
+		const std::string id = g_paramSFO.GetDiscID();
+		if (stvModo_ < 1 || id.empty())
+			return;
+		File::CreateFullPath(GetSysDirectory(DIRECTORY_APP_CACHE));
+		stvArchivo_ = (GetSysDirectory(DIRECTORY_APP_CACHE) / (id + ".stvrutinas")).ToString();
+		if (FILE *f = File::OpenCFile(Path(stvArchivo_), "rb")) {
+			u32 cab[2]{};
+			if (fread(cab, sizeof(cab), 1, f) == 1 && cab[0] == STV_RUT_MAGIA && cab[1] <= STV_RUT_MAX) {
+				stvRutinas_.resize(cab[1]);
+				stvRutinas_.resize(fread(stvRutinas_.data(), sizeof(StvRutina), cab[1], f));
+			}
+			fclose(f);
+			for (const StvRutina &r : stvRutinas_) stvVistas_.insert(StvClave(r.inicio, r.bytes, r.huella));
+		}
+		STV_LOG("STVRUTINAS: %d recordadas de %s", (int)stvRutinas_.size(), id.c_str());
+	}
+	// Guardar cada 10 s si hay nuevas: en la consola el proceso suele morir sin cerrar.
+	if (stvNuevas_ >= 16 && time_now_d() - stvGuardado_ >= 10.0) {
+		stvGuardado_ = time_now_d();
+		StvGuardar(false);
+	}
+	if (stvRutinas_.empty() || stvLlenas_)
+		return;
+	const Instant inicio = Instant::Now();
+	int hechas = 0;
+	const size_t mirar = std::min<size_t>(256, stvRutinas_.size());
+	for (size_t i = 0; i < mirar; i++) {
+		if (stvCursor_ >= stvRutinas_.size()) stvCursor_ = 0;
+		const StvRutina r = stvRutinas_[stvCursor_++];
+		if (!r.bytes || r.bytes > 0x10000 || !mips_->space->IsValid4AlignedAddress(r.inicio) || !Memory::IsValidRange(r.inicio, r.bytes) || *mips_->space->GetBlockShadowEntry(r.inicio) != 0)
+			continue;
+		if (XXH3_64bits(Memory::GetPointerUnchecked(r.inicio), r.bytes) != r.huella)
+			continue;
+		u32 mipsBytes;
+		if (CompileBlock(r.inicio, compileInstructions_, mipsBytes) != CompileResult::OK) {
+			// Sin lugar: se vacia como siempre y no se adelanta mas en esta partida.
+			codeFullClears_++;
+			stvLlenas_ = 1;
+			TimedClearCache();
+			STV_LOG("STVRUTINAS: sin lugar para codigo, se deja de adelantar");
+			return;
+		}
+		hechas++;
+		if (frontend_.CheckRounding(r.inicio)) {
+			TimedClearCache();
+			return;
+		}
+		if (inicio.ElapsedNanos() > 1200000)
+			break;
+	}
+	if (stvModo_ >= 2) {
+		static int total = 0, cuadros = 0; static double ms = 0.0;
+		total += hechas; ms += inicio.ElapsedNanos() * 1e-6;
+		if (++cuadros == 60) {
+			STV_LOG("STVRUTINAS: 60 cuadros, %d adelantadas, %.1f ms; lista %d, bloques %d, codigo %d KB", total, ms, (int)stvRutinas_.size(), blocks_.GetNumBlocks(), (int)(TargetCodeBytes() / 1024));
+			total = cuadros = 0; ms = 0.0;
+		}
 	}
 }
 
